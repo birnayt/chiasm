@@ -100,7 +100,7 @@ Every run is one identical command (`chiasm call -b in.bam -f ref.fa -r <region>
 ![CHIASM v1.4.0 4-arm paradigm ablation, mosaic traps, stress tests, and GQ calibration](figures/fig2_paradigm_ablation_and_adversarial.png)
 
 - **Variant-free nulls:** 0 / 0 / 0 false positives on Illumina, HiFi, and ONT.
-- **100× mosaics and artifact traps:** 0/20 trap false positives on Illumina and HiFi; 5/5 mosaics recalled at 15% on both, 4/5 phased HiFi at 5%.
+- **100× mosaics and artifact traps:** 0/10 false positives on forward-only strand-bias traps (13–28 Q35 alt reads) on both Illumina and HiFi; balanced-strand read-end traps (14 Q35 alt reads within 1–3 bp of read ends) remain an open limitation (10/10 Illumina, 7/10 HiFi called as mosaic). Mosaics: 5/5 recalled at 15% on both platforms, 4/5 phased HiFi at 5%.
 - **40× synthetic stress:** small-variant F1 0.9889 (Illumina), 1.0000 (HiFi), 0.9518 (ONT); 0 false SVs on all three 10× platforms.
 - **Element 30× short-read SVs:** 7/10 recalled at precision 0.700.
 - **VCF v4.3 audit of all 157,362 GIAB records:** 0 `PL[GT] != 0`, 0 `GQ > floor(QUAL)`, 0 format or bounds violations.

@@ -2,6 +2,12 @@
 
 All notable changes to CHIASM. Numbers come from the README and release notes of each version.
 
+## v1.5.2 — 2026-12-18
+
+- Weighted STEP 1B indels and SV clusters by continuous `1 - 10^(-MAPQ/10)` probability with `is_read2` R1-first paired-end tie-breaking (#2, @birnayt).
+- Deduplicated overlapping paired-end `BAM_FREAD2` mates in STEP 1C indel realignment matching STEP 1A (#3, @birnayt).
+- Hardened STEP 1C mate deduplication edge cases (malformed `R1|R2` flags, contig start `pos == 0`, left-soft-clipped R1 alignment start; #4, @birnayt).
+
 ## v1.5.1 — 2026-12-17
 
 - **Scale-marginalized two-sample read-end artifact Bayes factor (`stats.hpp`, `caller.hpp`):** Replaced the Gaussian z-score read-end penalty with an exact two-sample Bayes factor integrating out the unknown locus read-position scale analytically (`d + 0.5 ~ Exp(beta * lambda)` for alt reads vs `Exp(lambda)` for reference reads under a scale-invariant `1/lambda` prior, `beta ~ Gamma(0.5, b0 = 0.1)`, evaluated via 128-point zero-allocation Newton-peak quadrature).

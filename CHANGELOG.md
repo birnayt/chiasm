@@ -19,7 +19,7 @@ All notable changes to CHIASM. Numbers come from the README and release notes of
 - **Held-out chr22 HiFi SV:** 0.6632 → 0.6701 (+0.69 pp), GT 0.9062 → 0.9077.
 - **Illumina indels:** 30× HG002 chr20 0.9540 → 0.9569 (+0.29 pp; 16–49 bp indel false negatives 16 → 9), SNP 0.9932 → 0.9933; 61× dev indel 0.9753 → 0.9763 (+0.10 pp).
 - **Held-out chr22 SNP GQ calibration** (bins 0–20 to 80–100): the HiFi mid-range inversion is resolved (v1.4.0: 100.0% → 100.0% → 92.5% → 96.2% → 99.9%; v1.5.0: 71.4% → 86.0% → 100.0% → 99.9% → 99.9%). ONT 80.6% → 94.3% → 99.6% → 99.9% → 99.8%; Illumina 65.0% → 82.7% → 94.3% → 96.9% → 99.3%.
-- **Speed:** cold HG003 83× ONT 48.70 s → 24.88 s.
+- **Runtime (corrected):** Back-to-back timing on an idle 32-core host (`-t 16`) shows v1.5.0 is 10–30% slower than v1.4.0 (HG003 83× ONT 18.5 s → 22.2 s page-cache evicted; 18.2 s → 21.9 s warm). An earlier line claiming 48.70 s → 24.88 s compared against a loaded/cold-volume v1.4.0 run and has been removed.
 - **Stress:** 40× ONT small-variant F1 0.9086 → 0.9518 (+4.32 pp); 10× Illumina 0.8810 → 0.8876 (+0.66 pp).
 
 ### Method changes

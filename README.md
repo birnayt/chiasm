@@ -24,7 +24,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 - **Sharper realignment:** a semi-global run-length Pair-HMM and homopolymer Dirichlet-Multinomial scoring raise ONT indel F1 on every split (dev chr20 0.3845 → 0.3933).
 - **Exact phased likelihood:** removes double-counting and fixes the held-out chr22 HiFi mid-range GQ inversion.
 - **Better insertions:** medoid insertion consensus lifts held-out chr22 ONT SV F1 from 0.6742 to 0.6961, passing Sniffles2 (0.6897).
-- **Faster deep ONT:** HG003 83× ONT drops from 48.70 s to 24.88 s.
+- **Runtime note (vs v1.4.0):** Timed back-to-back on an idle 32-core host (`-t 16`), v1.5.0/v1.5.1 run 10–30% slower than v1.4.0 (e.g., HG003 83× ONT 18.5 s → 22.2 s cold page cache; 18.2 s → 21.9 s warm; the 24.88 s table value is an earlier single-run measurement).
 - **Trade-off:** marginal 1-bp homopolymer recall on HiFi dips slightly (dev indel F1 0.9725 → 0.9680).
 
 </details>

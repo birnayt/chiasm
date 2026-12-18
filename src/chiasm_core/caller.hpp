@@ -178,12 +178,25 @@ inline ChunkResult process_chunk(
     std::vector<SvSignature> sv_sigs;
     std::vector<ClipObs> clip_obs;
 
+    static constexpr uint8_t STEP1C_MIN_MAPQ = 10;
+    auto read_clip_span = [](const bam1_t* rec, int64_t aln_b, int64_t aln_e, int64_t& p_beg, int64_t& p_end) {
+        const uint32_t* rc = bam_get_cigar(rec);
+        int rn = rec->core.n_cigar;
+        int cb = (rn > 1 && bam_cigar_op(rc[0]) == BAM_CHARD_CLIP) ? 1 : 0;
+        int lsc = (rn > cb && bam_cigar_op(rc[cb]) == BAM_CSOFT_CLIP) ? bam_cigar_oplen(rc[cb]) : 0;
+        int ce = (rn > 1 && bam_cigar_op(rc[rn - 1]) == BAM_CHARD_CLIP) ? (rn - 2) : (rn - 1);
+        int rsc = (ce > cb && bam_cigar_op(rc[ce]) == BAM_CSOFT_CLIP) ? bam_cigar_oplen(rc[ce]) : 0;
+        p_beg = aln_b - lsc;
+        p_end = aln_e + rsc;
+    };
+
     // Store BOTH mate intervals for paired-end templates so Cavity BP phases across the insert gap!
     struct ReadMeta {
         int64_t pos = -1, end = -1;
         int64_t pos2 = -1, end2 = -1;
+        int64_t r1_phys_beg = -1, r1_phys_end = -1;
         uint8_t strand = 0, strand2 = 0;
-        uint8_t mapq = 0, mapq2 = 0;
+        uint8_t mapq = 0, mapq2 = 0, r1_mapq = 0;
         float nm_rate = 0.0f;
         bool is_spliced = false;
     };
@@ -250,6 +263,11 @@ inline ChunkResult process_chunk(
                     rm.strand2 = static_cast<uint8_t>(strand); rm.mapq2 = mapq;
                     rm.nm_rate = 0.5f * (rm.nm_rate + nm_rate);
                 }
+            }
+            if ((flg & BAM_FREAD1) && mapq >= STEP1C_MIN_MAPQ && aln_end > core_beg && aln_pos < core_end) {
+                auto& rm_r1 = reads_meta[rid];
+                read_clip_span(b.get(), aln_pos, aln_end, rm_r1.r1_phys_beg, rm_r1.r1_phys_end);
+                rm_r1.r1_mapq = mapq;
             }
         } else {
             rid = static_cast<uint32_t>(reads_meta.size());
@@ -1149,15 +1167,9 @@ inline ChunkResult process_chunk(
             while (it_re && (rret = sam_itr_next(fp_raw, it_re.get(), rb_ptr.get())) >= 0) {
                 uint16_t flg = rb_ptr->core.flag;
                 if (flg & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
-                if (rb_ptr->core.qual < 10 || rb_ptr->core.l_qseq <= 0) continue;
-                uint32_t* rcig = bam_get_cigar(rb_ptr.get());
-                int rncig = rb_ptr->core.n_cigar;
-                int ci_b = (rncig > 1 && bam_cigar_op(rcig[0]) == BAM_CHARD_CLIP) ? 1 : 0;
-                int lsc = (rncig > ci_b && bam_cigar_op(rcig[ci_b]) == BAM_CSOFT_CLIP) ? bam_cigar_oplen(rcig[ci_b]) : 0;
-                int ci_e = (rncig > 1 && bam_cigar_op(rcig[rncig - 1]) == BAM_CHARD_CLIP) ? (rncig - 2) : (rncig - 1);
-                int rsc = (ci_e > ci_b && bam_cigar_op(rcig[ci_e]) == BAM_CSOFT_CLIP) ? bam_cigar_oplen(rcig[ci_e]) : 0;
-                int64_t r_beg = rb_ptr->core.pos - lsc;
-                int64_t r_end = bam_endpos(rb_ptr.get()) + rsc;
+                if (rb_ptr->core.qual < STEP1C_MIN_MAPQ || rb_ptr->core.l_qseq <= 0) continue;
+                int64_t r_beg = 0, r_end = 0;
+                read_clip_span(rb_ptr.get(), rb_ptr->core.pos, bam_endpos(rb_ptr.get()), r_beg, r_end);
                 while (active_lo < rwins.size() && max_core_end[active_lo] + 16 < r_beg) ++active_lo;
                 if (active_lo >= rwins.size()) break;
                 if (rwins[active_lo].core_beg > r_end + 16) continue;
@@ -1171,6 +1183,14 @@ inline ChunkResult process_chunk(
                     auto& rw = rwins[wi_r];
                     if (rw.core_beg > r_end + 16) break;
                     if (r_beg > rw.core_beg - 6 || r_end < rw.core_end + 6) continue;
+                    // Deduplicate overlapping paired-end mates symmetrically across strands (skip R2 only when R1 also spans core)
+                    if (cm.is_paired && (flg & BAM_FREAD2) && re_rid != UINT32_MAX && re_rid < reads_meta.size()) {
+                        const auto& rm_ov = reads_meta[re_rid];
+                        if (rm_ov.r1_mapq >= STEP1C_MIN_MAPQ && rm_ov.r1_phys_beg >= 0 &&
+                            rm_ov.r1_phys_beg <= rw.core_beg - 6 && rm_ov.r1_phys_end >= rw.core_end + 6) {
+                            continue;
+                        }
+                    }
                     if (!rw.is_snp_check) {
                         if (st == 0) rw.span_s0++; else rw.span_s1++;
                         const auto& cl_ref = cands[rw.cand_idx];

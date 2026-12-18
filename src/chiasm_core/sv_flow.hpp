@@ -451,12 +451,22 @@ inline std::vector<SvCall> call_structural_variants(
     }
 
     auto emit_cluster = [&](SvType type, const std::vector<size_t>& idxs, int8_t forced_phase = 0) {
-        // Deterministic std::map by read_id
+        // Deterministic std::map by read_id (ignore MAPQ=0 before choosing best signature per read)
         std::map<uint32_t, size_t> by_read;
         for (size_t idx : idxs) {
-            uint32_t rid = sigs[idx].read_id;
+            const auto& cur = sigs[idx];
+            if (cur.mapq == 0) continue;
+            uint32_t rid = cur.read_id;
             auto it = by_read.find(rid);
-            if (it == by_read.end() || sigs[idx].source < sigs[it->second].source) by_read[rid] = idx;
+            bool take = (it == by_read.end());
+            if (!take) {
+                const auto& prev = sigs[it->second];
+                if (cur.source != prev.source) take = (cur.source < prev.source);
+                else if (cur.mapq != prev.mapq) take = (cur.mapq > prev.mapq);
+                else if (cur.strand != prev.strand) take = (cur.strand < prev.strand);
+                else take = (cur.pos < prev.pos);
+            }
+            if (take) by_read[rid] = idx;
         }
         int sup = static_cast<int>(by_read.size());
         if (sup < 2) return;
@@ -465,27 +475,34 @@ inline std::vector<SvCall> call_structural_variants(
         std::vector<int32_t> lens;
         std::vector<std::string> iseqs;
         std::map<int64_t, int> ps_votes;
-        int s0_sup = 0, s1_sup = 0, h0_sup = 0, h1_sup = 0;
+        double w_bp_s0 = 0.0, w_bp_s1 = 0.0, w_pe_sig = 0.0, w_mq_sum = 0.0;
+        int h0_sup = 0, h1_sup = 0;
         double sum_mq = 0.0;
 
         for (const auto& kv : by_read) {
             const auto& s = sigs[kv.second];
+            double w_mq = 1.0 - std::pow(10.0, -0.1 * static_cast<double>(s.mapq));
             if (s.source <= 1) {
                 poss.push_back(s.pos); ends.push_back(s.end); lens.push_back(s.svlen);
             }
             if (!s.ins_seq.empty()) iseqs.push_back(s.ins_seq);
-            if (s.source == 2) { /* PE pair spans + and - mates; split evenly below */ }
-            else if (s.strand == 0) s0_sup++; else s1_sup++;
+            if (s.source == 2) { w_pe_sig += w_mq; }
+            else if (s.strand == 0) w_bp_s0 += w_mq; else w_bp_s1 += w_mq;
             if (s.hap_p0 > 0.72f) h0_sup++;
             else if (s.hap_p0 < 0.28f) h1_sup++;
             if (s.read_id < read_ps_id.size() && read_ps_id[s.read_id] > 0) {
                 ps_votes[read_ps_id[s.read_id]]++;
             }
-            sum_mq += s.mapq;
+            sum_mq += w_mq * s.mapq;
+            w_mq_sum += w_mq;
         }
-        int bp_s0 = s0_sup, bp_s1 = s1_sup;
-        int n_bp_sig = bp_s0 + bp_s1;
+        sup = static_cast<int>(std::llround(w_bp_s0 + w_bp_s1 + w_pe_sig));
+        if (sup < 2) return;
+        int n_bp_sig = std::clamp(static_cast<int>(std::llround(w_bp_s0 + w_bp_s1)), 0, sup);
+        int bp_s0 = std::clamp(static_cast<int>(std::llround(w_bp_s0)), 0, n_bp_sig);
+        int bp_s1 = n_bp_sig - bp_s0;
         int n_pe_sig = sup - n_bp_sig;
+        int s0_sup = bp_s0, s1_sup = bp_s1;
         if (n_pe_sig > 0) { s0_sup += n_pe_sig / 2; s1_sup += (n_pe_sig - n_pe_sig / 2); }
         bool pe_only = poss.empty();
         if (pe_only) {
@@ -493,6 +510,7 @@ inline std::vector<SvCall> call_structural_variants(
                 const auto& s = sigs[kv.second];
                 poss.push_back(s.pos); ends.push_back(s.end); lens.push_back(s.svlen);
             }
+            if (poss.empty()) return;
         }
         std::sort(poss.begin(), poss.end());
         std::sort(ends.begin(), ends.end());
@@ -531,7 +549,7 @@ inline std::vector<SvCall> call_structural_variants(
         int n0 = std::max(s0_sup, n_eff / 2);
         int n1 = std::max(s1_sup, n_eff - (n_eff / 2));
 
-        double mean_mq_sv = sum_mq / std::max(1, sup);
+        double mean_mq_sv = (w_mq_sum > 1e-6) ? (sum_mq / w_mq_sum) : 0.0;
         double e_mq_sv = std::pow(10.0, -0.1 * std::clamp(mean_mq_sv, 0.0, 60.0));
         double e_sv_bp = std::clamp(cm.eps_chim * 0.05 + 0.1 * e_mq_sv, 5e-5, 0.05);
         double kappa_sv_bp = std::clamp(500.0 / (1.0 + 30.0 * cm.total_err_rate), 120.0, 500.0);

@@ -154,6 +154,54 @@ inline std::array<double, 7> hp_transition_row(const ChannelModel& cm, int stran
     return row;
 }
 
+// Exact scale-marginalized two-sample Bayes factor for read-end concentration:
+// Alt reads have d_i + 0.5 ~ Exp(beta * lambda) and ref reads have d_j + 0.5 ~ Exp(lambda),
+// with unknown locus scale lambda integrated out analytically under the scale-invariant prior 1/lambda:
+//   BF(beta) = beta^k * [(A + R) / (beta * A + R)]^(k + m),  beta ~ Gamma(0.5, b0 = 0.1).
+// Exact properties: m = 0 (hom-alt / no ref reads) gives BF = 1 (0 penalty); d = 0 amplicon/edge sites
+// have A/k = R/m = 0.5 -> 0 penalty; large m smoothly recovers the plug-in Gamma-Exponential limit.
+inline double read_end_artifact_log_bf(int k_alt, double A, int m_ref, double R, double b0 = 0.1) {
+    if (k_alt < 4 || m_ref < 1 || !(A > 0.0) || !(R > 0.0)) return 0.0;
+    double k = static_cast<double>(k_alt);
+    double m = static_cast<double>(m_ref);
+    if (A / k >= R / m) return 0.0;
+    double b_init = std::min((k / A) / (m / R), (k + 0.5) / b0);
+    double u = std::clamp(std::log(std::max(1e-6, b_init)), -14.0, 14.0);
+    for (int it = 0; it < 12; ++it) {
+        double b = std::exp(u);
+        double denom = b * A + R;
+        double fp = (k + 0.5) - b0 * b - (k + m) * (b * A / denom);
+        double fpp = -(b0 * b + (k + m) * (b * A * R) / (denom * denom));
+        double step = std::clamp(-fp / std::min(-1e-12, fpp), -2.0, 2.0);
+        u = std::clamp(u + step, -15.0, 15.0);
+        if (std::abs(step) < 1e-10) break;
+    }
+    double b_pk = std::exp(u);
+    double den_pk = b_pk * A + R;
+    double curv = b0 * b_pk + (k + m) * (b_pk * A * R) / (den_pk * den_pk);
+    double sig = 1.0 / std::sqrt(std::max(1e-6, curv));
+    double u0 = std::max(-16.0, u - 10.0 * sig);
+    double u1 = std::min(16.0, u + 10.0 * sig);
+    constexpr int N = 128;
+    double du = (u1 - u0) / N;
+    double c = 0.5 * std::log(b0) - std::lgamma(0.5);
+    double lAR = std::log(A + R);
+    double vals[N + 1];
+    double mx = -1e300;
+    for (int i = 0; i <= N; ++i) {
+        double ui = u0 + i * du;
+        double b = std::exp(ui);
+        double v = c + (k + 0.5) * ui - b0 * b + (k + m) * (lAR - std::log(b * A + R));
+        vals[i] = v;
+        if (v > mx) mx = v;
+    }
+    double acc = 0.0;
+    for (int i = 0; i <= N; ++i) {
+        acc += ((i == 0 || i == N) ? 0.5 : 1.0) * std::exp(vals[i] - mx);
+    }
+    return std::max(0.0, mx + std::log(acc * du));
+}
+
 struct AlleleScore {
     double ll_00 = 0.0;
     double ll_01 = 0.0;
@@ -296,7 +344,8 @@ inline AlleleScore score_biallelic_locus(
     double k_het_in = 45.0,
     double k_hom_in = 35.0,
     double log_prior_ref_over_bio = 7.0,
-    int ploidy = 2
+    int ploidy = 2,
+    double log_end_bf = 0.0
 ) {
     AlleleScore sc;
     int k = k0 + k1, n = n0 + n1;
@@ -476,7 +525,7 @@ inline AlleleScore score_biallelic_locus(
         log_bf_comp = -log_sum_exp(-raw_bf, -(log_bio_over_str_prior + log_prior_ref_over_bio));
     }
     double z_ex = std::max(0.0, z_end_raw - 2.0);
-    sc.log_end_pen = -0.5 * z_ex * z_ex;
+    sc.log_end_pen = (log_end_bf > 0.0) ? -log_end_bf : (-0.5 * z_ex * z_ex);
     sc.log_paralog_pen = std::min(0.0, log_paralog_pen);
     sc.log_bf_net = log_bf_comp + sc.log_end_pen + sc.log_paralog_pen;
     double log_bf_dip_comp = sc.log_bf_dip;

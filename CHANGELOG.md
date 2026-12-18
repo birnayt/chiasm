@@ -2,6 +2,15 @@
 
 All notable changes to CHIASM. Numbers come from the README and release notes of each version.
 
+## v1.5.1 — 2026-12-17
+
+- **Scale-marginalized two-sample read-end artifact Bayes factor (`stats.hpp`, `caller.hpp`):** Replaced the Gaussian z-score read-end penalty with an exact two-sample Bayes factor integrating out the unknown locus read-position scale analytically (`d + 0.5 ~ Exp(beta * lambda)` for alt reads vs `Exp(lambda)` for reference reads under a scale-invariant `1/lambda` prior, `beta ~ Gamma(0.5, b0 = 0.1)`, evaluated via 128-point zero-allocation Newton-peak quadrature).
+  - Eliminates all balanced-strand read-end artifact false positives on the verified 20-active-trap 100× suite (`adversarial_suite_v2`: `10/10 → 0/10` Illumina, `7/10 → 0/10` HiFi; `0/10` strand-bias on both; `0/20` total per platform).
+  - Exact zero penalty when `m_ref = 0` (hom-alt variants) or when reference and alternate reads share read-end proximity (preserving `d = 0, 1, 3` amplicon and contig-edge het/hom SNPs at depths up to `2000×`).
+  - Zero regressions across all 9 GIAB datasets (`24/24` SNP/indel/SV F1 cells non-regressing; ONT SNP F1 rises on all three splits: `dev` `0.9596 → 0.9602`, `chr22` `0.9618 → 0.9634`, `HG003` `0.9720 → 0.9721`; `chr22` Illumina SNP `0.9879 → 0.9880`), `10×`/`40×` stress suites (`10×` Illumina `0.8876`), `0/0/0` pure nulls, and identical 100× mosaic recall.
+- **Proband-only haploid `call_trio_joint` fix (`#1`, `trio_joint.hpp`):** Emits haploid `GT` (`1`/`0`) without `PS` on `ploidy = 1` contigs in proband-only mode, and excludes haploid reference SVs (`GT = 0`) from SV suppression in duo/trio mode.
+- Updated `figures/fig2_paradigm_ablation_and_adversarial.{png,pdf}` Panel B footnote to match `adversarial_suite_v2`.
+
 ## v1.5.0 — 2026-12-17
 
 ### Gains

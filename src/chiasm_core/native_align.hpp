@@ -1439,7 +1439,7 @@ inline AlignStats native_align_to_bam(
         sam_hdr_add_line(hdr.get(), "SQ", "SN", r.name.c_str(), "LN", slen.c_str(), nullptr);
     }
     sam_hdr_add_line(hdr.get(), "RG", "ID", sample_name.c_str(), "SM", sample_name.c_str(), nullptr);
-    sam_hdr_add_line(hdr.get(), "PG", "ID", "chiasm-align", "PN", "chiasm-align", "VN", "1.5.0", nullptr);
+    sam_hdr_add_line(hdr.get(), "PG", "ID", "chiasm-align", "PN", "chiasm-align", "VN", "1.5.1", nullptr);
 
     auto write_alns_to_bam = [&](const std::string& bam_dest, const std::vector<BuiltAln>& alns) {
         SamFileLocalPtr fp(sam_open(bam_dest.c_str(), "wb"));

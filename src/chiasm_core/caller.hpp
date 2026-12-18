@@ -480,7 +480,7 @@ inline ChunkResult process_chunk(
         int dp;
         double e0, e1, kappa0, kappa1;
         double mq_alt = 60.0, mq_ref = 60.0;
-        double z_end_raw = 0.0;
+        double log_end_bf = 0.0;
         double log_paralog_pen = 0.0;
         bool allow_mosaic = true;
         AlleleScore pass1_sc;
@@ -597,15 +597,16 @@ inline ChunkResult process_chunk(
         const auto& ev = snp_ev[ci];
         if (ev.alt_d_raw.size() >= 4) {
             size_t wi_s = static_cast<size_t>(cl.pos0 - win_beg);
-            double half_L = std::max(50.0, 0.5 * cm.mean_rlen);
-            double mu_ref = (pile[wi_s].cnt_d_ref >= 4) ? (pile[wi_s].sum_d_ref / pile[wi_s].cnt_d_ref) : (0.5 * half_L);
-            double mean_alt = std::accumulate(ev.alt_d_raw.begin(), ev.alt_d_raw.end(), 0.0) / ev.alt_d_raw.size();
-            double n_alt_d = static_cast<double>(ev.alt_d_raw.size());
-            double n_ref_d = std::max(4.0, static_cast<double>(pile[wi_s].cnt_d_ref));
-            double var_u = (half_L * half_L) / 12.0;
-            double se_diff = std::sqrt(var_u * (1.0 / n_alt_d + 1.0 / n_ref_d));
-            double z_pos = (mu_ref - mean_alt) / std::max(1.0, se_diff);
-            cl.z_end_raw = std::max(0.0, z_pos - 1.5);
+            int m_ref = static_cast<int>(pile[wi_s].cnt_d_ref);
+            if (m_ref >= 1) {
+                double R = static_cast<double>(pile[wi_s].sum_d_ref) + 0.5 * m_ref;
+                double cap = 3.0 * R / m_ref;
+                double Asum = 0.0;
+                for (uint32_t d : ev.alt_d_raw) {
+                    Asum += std::min(static_cast<double>(d) + 0.5, cap);
+                }
+                cl.log_end_bf = read_end_artifact_log_bf(static_cast<int>(ev.alt_d_raw.size()), Asum, m_ref, R);
+            }
         }
         if (ev.alt_nm.size() >= 4) {
             double mean_nm = std::accumulate(ev.alt_nm.begin(), ev.alt_nm.end(), 0.0) / ev.alt_nm.size();
@@ -1383,14 +1384,14 @@ inline ChunkResult process_chunk(
             cl.k0, cl.n0, cl.k1, cl.n1,
             e0_use, k0_use, e1_use, k1_use,
             cm.log_pi_art_ratio,
-            cl.z_end_raw, cl.log_paralog_pen,
+            0.0, cl.log_paralog_pen,
             cc, e_hom, cl.allow_mosaic, het_bias,
-            false, cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy
+            false, cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy, cl.log_end_bf
         );
         if (cl.has_hp_hist && cl.is_pure_hp && cl.ma_alt2_s.empty() && std::abs(cl.indel_len) <= 3) {
             sc = score_hp_dm_locus(
                 cl.hp_hist_s0, cl.hp_hist_s1, cm, cl.hp_repeat_len, cl.indel_len, cl.hp_base,
-                k0_use, k1_use, e_mq_ind, cm.log_pi_art_ratio, cl.z_end_raw, cl.log_paralog_pen,
+                k0_use, k1_use, e_mq_ind, cm.log_pi_art_ratio, 0.0, cl.log_paralog_pen,
                 sc.log_ph_delta, 7.0, chrom_ploidy
             );
         }
@@ -1907,7 +1908,7 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     std::ofstream ofs(cfg.out_vcf);
     if (!ofs) throw std::runtime_error("Cannot open output VCF: " + cfg.out_vcf);
     ofs << "##fileformat=VCFv4.3\n";
-    ofs << "##source=CHIASM-v1.5.0\n";
+    ofs << "##source=CHIASM-v1.5.1\n";
     for (const auto& c : contigs) {
         ofs << "##contig=<ID=" << c.first << ",length=" << c.second << ">\n";
     }

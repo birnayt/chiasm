@@ -1610,7 +1610,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
     std::ostringstream hdr_ss;
     hdr_ss << "##fileformat=VCFv4.3\n";
-    hdr_ss << "##source=CHIASM-TrioJoint-v1.5.0\n";
+    hdr_ss << "##source=CHIASM-TrioJoint-v1.5.1\n";
     for (size_t t = 0; t < ref_names.size(); ++t) {
         hdr_ss << "##contig=<ID=" << ref_names[t] << ",length=" << ref_seqs[t].size() << ">\n";
     }

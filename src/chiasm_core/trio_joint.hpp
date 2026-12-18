@@ -1432,12 +1432,13 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         if (pat_nonref) best_any_lbf = std::max(best_any_lbf, std::max(post_p[1], post_p[2]) - post_p[0]);
         fs.qual = std::clamp(10.0 * std::max(0.0, best_any_lbf) / std::log(10.0), 0.0, 999.0);
 
+        if (pl_c == 1) {
+            fs.prob_gt = (best_c_dos == 2) ? "1" : "0";
+            fs.prob_ps = -1;
+        }
+
         // Exact complete Mendelian inheritance classification (zero ad-hoc de novo filter ladder!)
         if (has_pat || has_mat) {
-            if (pl_c == 1) {
-                fs.prob_gt = (best_c_dos == 2) ? "1" : "0";
-                fs.prob_ps = -1;
-            }
             if (has_pat && pl_p == 1) fs.pat_gt = (best_p == 2) ? "1" : "0";
             if (has_mat && pl_m == 1) fs.mat_gt = (best_m == 2) ? "1" : "0";
             if (has_mat && pl_m == 0) { fs.mat_gt = "./."; fs.mat_gq = 0; fs.mat_pl = {0, 0, 0}; }
@@ -1546,7 +1547,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     {
         std::vector<size_t> sv_idxs;
         for (size_t i = 0; i < finals.size(); ++i) {
-            if (finals[i].keep && cands[i].is_sv && finals[i].prob_gt != "0|0" && finals[i].prob_gt != "0/0") {
+            if (finals[i].keep && cands[i].is_sv && finals[i].prob_gt != "0|0" && finals[i].prob_gt != "0/0" && finals[i].prob_gt != "0") {
                 sv_idxs.push_back(i);
             }
         }

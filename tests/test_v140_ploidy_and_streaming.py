@@ -364,3 +364,79 @@ def test_12mb_contig_alignment_exact_coords(tmp_path: Path) -> None:
     assert st.n_mapped == 1 and st.n_supplementary == 0
     recs = list(pysam.AlignmentFile(out_bam, "rb"))
     assert len(recs) == 1 and recs[0].reference_start == 0 and recs[0].reference_end == 12_000_000
+
+
+@pytest.mark.skipif(not HAS_PYSAM, reason="pysam required")
+def test_proband_only_haploid_contig_gt_and_pl_consistent(tmp_path: Path) -> None:
+    """In proband-only call_trio_joint (no parent BAMs), hemizygous ploidy=1 contigs must emit
+    haploid GT=('1',) with 2-element PL (PL[GT]==0) and no PS/INHERITANCE, while diploid contigs
+    keep 2-allele GT and 3-element PL."""
+    rng = random.Random(888)
+    bases = "ACGT"
+    mut = lambda c: bases[(bases.index(c) + 1) % 4]
+    c1 = "".join(rng.choice(bases) for _ in range(30000))
+    c2 = "".join(rng.choice(bases) for _ in range(30000))
+    c3 = "".join(rng.choice(bases) for _ in range(30000))
+    c4 = "".join(rng.choice(bases) for _ in range(30000))
+    cy = "".join(rng.choice(bases) for _ in range(30000))
+    ref_fa = tmp_path / "po_hap.fa"
+    _write_fa(ref_fa, [("chr1", c1), ("chr2", c2), ("chr3", c3), ("chr4", c4), ("chrY", cy)])
+    _write_fai(ref_fa)
+
+    c4_alt = list(c4)
+    for p in range(3000, 27000, 3000):
+        c4_alt[p] = mut(c4[p])
+    cy_alt = list(cy)
+    for p in range(3000, 25000, 4500):
+        cy_alt[p] = mut(cy[p])
+    c4_alt_s = "".join(c4_alt)
+    cy_alt_s = "".join(cy_alt)
+
+    p_fq = tmp_path / "p.fq.gz"
+    _sim_fq([(c1, c1, 40), (c2, c2, 40), (c3, c3, 40), (c4, c4_alt_s, 40), (cy_alt_s, cy_alt_s, 20)], 81, p_fq)
+    hap1_fa = tmp_path / "hap1.fa"
+    _write_fa(hap1_fa, [("ctg_c4", c4_alt_s), ("ctg_cy", cy_alt_s)])
+
+    chiasm.align_batch_to_bam(
+        str(ref_fa),
+        [
+            (str(p_fq), str(tmp_path / "p.bam"), "PROBAND", 0, False),
+            (str(hap1_fa), str(tmp_path / "h1.bam"), "PROBAND", 1, True),
+        ],
+        threads=4,
+    )
+    cm_p = chiasm.calibrate_channel(str(tmp_path / "p.bam"), str(ref_fa))
+    assert cm_p.ploidy_for("chr4") == 2
+    assert cm_p.ploidy_for("chrY") == 1
+
+    for tag, h1_bam in (("reads_only", ""), ("with_asm", str(tmp_path / "h1.bam"))):
+        out_vcf = tmp_path / f"po_{tag}.vcf.gz"
+        chiasm.call_trio_joint(
+            ref_path=str(ref_fa),
+            hap1_bam=h1_bam,
+            proband_bam=str(tmp_path / "p.bam"),
+            out_vcf=str(out_vcf),
+            threads=4,
+        )
+        recs = list(pysam.VariantFile(str(out_vcf)))
+        y_recs = [r for r in recs if r.chrom == "chrY"]
+        c4_recs = [r for r in recs if r.chrom == "chr4"]
+        assert len(y_recs) >= 4, f"{tag}: expected >= 4 chrY calls, got {len(y_recs)}"
+        assert len(c4_recs) >= 6, f"{tag}: expected >= 6 diploid chr4 calls, got {len(c4_recs)}"
+        with gzip.open(out_vcf, "rt", encoding="utf-8") as fh:
+            y_gt_strs = [
+                line.rstrip("\n").split("\t")[9].split(":")[0]
+                for line in fh
+                if not line.startswith("#") and line.startswith("chrY\t")
+            ]
+        assert y_gt_strs and all(gt == "1" for gt in y_gt_strs), f"{tag}: unexpected raw chrY GTs {y_gt_strs}"
+        for r in y_recs:
+            s = r.samples["PROBAND"]
+            assert s["GT"] == (1,), f"{tag}: haploid chrY emitted non-haploid GT={s['GT']}"
+            assert len(s["PL"]) == 2 and s["PL"][s["GT"][0]] == 0 and s["GQ"] > 0
+            assert "PS" not in r.format, f"{tag}: haploid chrY must not emit PS"
+            assert "INHERITANCE" not in r.info
+        for r in c4_recs:
+            s = r.samples["PROBAND"]
+            assert len(s["GT"]) == 2 and len(s["PL"]) == 3
+            assert "INHERITANCE" not in r.info

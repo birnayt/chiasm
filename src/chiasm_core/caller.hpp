@@ -81,6 +81,7 @@ struct SitePileup {
     uint32_t mq_sum_alt = 0, mq_cnt_alt = 0;
     uint32_t mq_sum_ref = 0, mq_cnt_ref = 0;
     uint32_t span_s0 = 0, span_s1 = 0;
+    double wspan_s0 = 0.0, wspan_s1 = 0.0;
     float sum_d_ref = 0.0f;
     uint32_t cnt_d_ref = 0;
 };
@@ -100,6 +101,7 @@ struct IndelObs {
     int d_raw;
     float nm_rate;
     bool in_span;
+    uint8_t is_read2;
 };
 
 struct ClipObs {
@@ -354,12 +356,13 @@ inline ChunkResult process_chunk(
                     int bq = qual[qp];
                     auto& sp = pile[wi];
                     if (sp.tot_dp < 2000000000u) { sp.tot_dp++; total_dp[wi]++; }
-                    if (rp >= aln_pos + smarg && rp + smarg < aln_end) {
-                        if (strand == 0) { if (sp.span_s0 < 2000000000u) sp.span_s0++; }
-                        else             { if (sp.span_s1 < 2000000000u) sp.span_s1++; }
-                    }
                     double e_bq_raw = cm.sub_alt_err(strand, bq);
                     double e_mq = std::pow(10.0, -0.1 * static_cast<double>(mapq));
+                    if (rp >= aln_pos + smarg && rp + smarg < aln_end) {
+                        double w_mq = 1.0 - e_mq;
+                        if (strand == 0) { if (sp.span_s0 < 2000000000u) sp.span_s0++; sp.wspan_s0 += w_mq; }
+                        else             { if (sp.span_s1 < 2000000000u) sp.span_s1++; sp.wspan_s1 += w_mq; }
+                    }
                     double e_site = std::clamp(e_bq_raw + (1.0 - e_bq_raw) * (e_mq / 3.0), 1e-5, 0.25);
                     double e_tot_base = std::clamp(3.0 * e_bq_raw, 0.0, 0.75);
                     float w_obs = static_cast<float>(std::max(0.0, 1.0 - (4.0 / 3.0) * e_tot_base) * (1.0 - e_mq));
@@ -466,7 +469,7 @@ inline ChunkResult process_chunk(
                 int64_t gend = (glen < 0) ? (gpos - glen) : gpos;
                 sv_sigs.push_back({st, gpos, gend, glen, rid, static_cast<uint8_t>(strand), mapq, 0, 0.5f, std::move(gseq)});
             } else if (std::abs(glen) >= 1) {
-                small_indels.push_back({gpos, glen, std::move(gseq), rid, static_cast<uint8_t>(strand), mapq, gd_raw, nm_rate, ginsp});
+                small_indels.push_back({gpos, glen, std::move(gseq), rid, static_cast<uint8_t>(strand), mapq, gd_raw, nm_rate, ginsp, static_cast<uint8_t>((flg & BAM_FREAD2) != 0)});
             }
             gi = gj;
         }
@@ -643,6 +646,7 @@ inline ChunkResult process_chunk(
         uint8_t strand;
         uint8_t mapq;
         uint8_t in_span;
+        uint8_t is_read2;
         std::string ref_s;
         std::string alt_s;
     };
@@ -670,12 +674,19 @@ inline ChunkResult process_chunk(
         left_normalize_allele(ref, win_beg, p0, ra, aa);
         int32_t nlen = static_cast<int32_t>(aa.size()) - static_cast<int32_t>(ra.size());
         if (nlen == 0 || std::abs(nlen) >= 50) continue;
-        norm_indels.push_back({p0, nlen, io.read_id, io.strand, io.mapq, static_cast<uint8_t>(io.in_span ? 1 : 0), std::move(ra), std::move(aa)});
+        norm_indels.push_back({p0, nlen, io.read_id, io.strand, io.mapq, static_cast<uint8_t>(io.in_span ? 1 : 0), io.is_read2, std::move(ra), std::move(aa)});
     }
     std::sort(norm_indels.begin(), norm_indels.end(), [](const NormIndel& a, const NormIndel& b) {
         if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
         if (a.len != b.len) return a.len < b.len;
-        return a.read_id < b.read_id;
+        if (a.read_id != b.read_id) return a.read_id < b.read_id;
+        bool a_nz = (a.mapq > 0), b_nz = (b.mapq > 0);
+        if (a_nz != b_nz) return a_nz > b_nz;
+        if (a.is_read2 != b.is_read2) return a.is_read2 < b.is_read2;
+        if (a.mapq != b.mapq) return a.mapq > b.mapq;
+        if (a.in_span != b.in_span) return a.in_span > b.in_span;
+        if (a.strand != b.strand) return a.strand < b.strand;
+        return a.alt_s < b.alt_s;
     });
 
     struct IndelGroup {
@@ -685,6 +696,7 @@ inline ChunkResult process_chunk(
         int s0 = 0, s1 = 0;
         int s0_insp = 0, s1_insp = 0;
         double mq_sum = 0.0;
+        double w_mq_sum = 0.0;
         std::vector<std::string> seqs;
         std::vector<std::pair<uint32_t, uint8_t>> reads;
     };
@@ -698,8 +710,8 @@ inline ChunkResult process_chunk(
         size_t wi = static_cast<size_t>(p0 - win_beg);
         if (wi >= W || (ni_j - ni_i) < 2) { ni_i = ni_j; continue; }
 
-        int n0_span = pile[wi].span_s0;
-        int n1_span = pile[wi].span_s1;
+        int n0_span = static_cast<int>(std::llround(pile[wi].wspan_s0));
+        int n1_span = static_cast<int>(std::llround(pile[wi].wspan_s1));
         int dp_span = n0_span + n1_span;
         int dp_full = std::max<int>(dp_span, total_dp[wi]);
         if (dp_full < 3) { ni_i = ni_j; continue; }
@@ -718,18 +730,28 @@ inline ChunkResult process_chunk(
             g.pos0 = p0; g.len = cur_len;
             g.ref_s = norm_indels[gi_s].ref_s;
             g.alt_s = norm_indels[gi_s].alt_s;
+            double ws0 = 0.0, ws1 = 0.0, ws0_insp = 0.0, ws1_insp = 0.0;
             uint32_t prev_rid = UINT32_MAX;
             for (size_t k = gi_s; k < gi_e; ++k) {
                 const auto& x = norm_indels[k];
                 if (x.read_id == prev_rid) continue;
                 prev_rid = x.read_id;
-                if (x.strand == 0) { g.s0++; if (x.in_span) g.s0_insp++; }
-                else               { g.s1++; if (x.in_span) g.s1_insp++; }
-                g.mq_sum += x.mapq;
+                double w_mq = 1.0 - std::pow(10.0, -0.1 * static_cast<double>(x.mapq));
+                if (w_mq <= 0.0) continue;
+                if (x.strand == 0) { ws0 += w_mq; if (x.in_span) ws0_insp += w_mq; }
+                else               { ws1 += w_mq; if (x.in_span) ws1_insp += w_mq; }
+                g.mq_sum += w_mq * x.mapq;
+                g.w_mq_sum += w_mq;
                 if (cur_len > 0) g.seqs.push_back(x.alt_s.substr(1));
                 g.reads.push_back({x.read_id, x.strand});
             }
-            if (g.s0 + g.s1 >= 2) groups.push_back(std::move(g));
+            int tot = static_cast<int>(std::llround(ws0 + ws1));
+            g.s0 = std::clamp(static_cast<int>(std::llround(ws0)), 0, tot);
+            g.s1 = tot - g.s0;
+            int tot_insp = std::min(tot, static_cast<int>(std::llround(ws0_insp + ws1_insp)));
+            g.s0_insp = std::clamp(static_cast<int>(std::llround(ws0_insp)), 0, std::min(g.s0, tot_insp));
+            g.s1_insp = std::min(g.s1, tot_insp - g.s0_insp);
+            if (tot >= 2) groups.push_back(std::move(g));
             gi_s = gi_e;
         }
         ni_i = ni_j;
@@ -784,7 +806,7 @@ inline ChunkResult process_chunk(
         bool keep_for_cav = (use_cavity && sup >= 5 && sup * 5 >= dp_full);
         if (sc1.log_bf_net < 2.5 && !keep_for_cav) continue;
 
-        double mq_alt = g1->mq_sum / std::max(1, sup);
+        double mq_alt = (g1->w_mq_sum > 1e-6) ? (g1->mq_sum / g1->w_mq_sum) : 0.0;
         double mq_pen = 0.0;
 
         if (g1->len > 0 && !g1->seqs.empty()) {

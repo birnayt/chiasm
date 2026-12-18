@@ -194,11 +194,12 @@ inline ChunkResult process_chunk(
     struct ReadMeta {
         int64_t pos = -1, end = -1;
         int64_t pos2 = -1, end2 = -1;
-        int64_t r1_phys_beg = -1, r1_phys_end = -1;
+        int64_t r1_aln_pos = -1, r1_phys_beg = -1, r1_phys_end = -1;
         uint8_t strand = 0, strand2 = 0;
         uint8_t mapq = 0, mapq2 = 0, r1_mapq = 0;
         float nm_rate = 0.0f;
         bool is_spliced = false;
+        bool has_r1 = false;
     };
     std::vector<ReadMeta> reads_meta;
     std::unordered_map<std::string, uint32_t> qname_to_id;
@@ -267,7 +268,9 @@ inline ChunkResult process_chunk(
             if ((flg & BAM_FREAD1) && mapq >= STEP1C_MIN_MAPQ && aln_end > core_beg && aln_pos < core_end) {
                 auto& rm_r1 = reads_meta[rid];
                 read_clip_span(b.get(), aln_pos, aln_end, rm_r1.r1_phys_beg, rm_r1.r1_phys_end);
+                rm_r1.r1_aln_pos = aln_pos;
                 rm_r1.r1_mapq = mapq;
+                rm_r1.has_r1 = true;
             }
         } else {
             rid = static_cast<uint32_t>(reads_meta.size());
@@ -1183,10 +1186,11 @@ inline ChunkResult process_chunk(
                     auto& rw = rwins[wi_r];
                     if (rw.core_beg > r_end + 16) break;
                     if (r_beg > rw.core_beg - 6 || r_end < rw.core_end + 6) continue;
-                    // Deduplicate overlapping paired-end mates symmetrically across strands (skip R2 only when R1 also spans core)
-                    if (cm.is_paired && (flg & BAM_FREAD2) && re_rid != UINT32_MAX && re_rid < reads_meta.size()) {
+                    // Deduplicate overlapping paired-end mates symmetrically across strands (skip R2 only when R1 spans core with aligned start <= rw.core_end + 16)
+                    if (cm.is_paired && (flg & BAM_FREAD2) && !(flg & BAM_FREAD1) && re_rid != UINT32_MAX && re_rid < reads_meta.size()) {
                         const auto& rm_ov = reads_meta[re_rid];
-                        if (rm_ov.r1_mapq >= STEP1C_MIN_MAPQ && rm_ov.r1_phys_beg >= 0 &&
+                        if (rm_ov.has_r1 && rm_ov.r1_mapq >= STEP1C_MIN_MAPQ &&
+                            rm_ov.r1_aln_pos <= rw.core_end + 16 &&
                             rm_ov.r1_phys_beg <= rw.core_beg - 6 && rm_ov.r1_phys_end >= rw.core_end + 6) {
                             continue;
                         }

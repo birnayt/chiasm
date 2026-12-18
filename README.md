@@ -4,7 +4,7 @@
 
 **v1.5.1** · Unified, zero-tuning SNP, indel, mosaic, structural variant, and Mendelian trio calling across Illumina, PacBio HiFi, and Oxford Nanopore reads — with zero sequencing-platform flags.
 
-https://github.com/user-attachments/assets/ba9e2815-7965-4fe7-ad53-b75e775531ba
+https://github.com/user-attachments/assets/c9483b35-04da-4ba7-bdba-04c5ec875510
 
 CHIASM replaces multi-tool pipelines (`bcftools`, `FreeBayes`, `Sniffles2`, `cuteSV`) with one native C++20/OpenMP streaming engine for BAM and CRAM. It learns error physics, per-contig ploidy, and genotype dispersion from the alignments, then emits read-phased SNPs, indels (1–49 bp), subclonal mosaics, and structural variants (DEL, INS, INV, DUP ≥ 50 bp) in VCF v4.3.
 

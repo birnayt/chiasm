@@ -197,6 +197,7 @@ inline ChunkResult process_chunk(
         int64_t pos = -1, end = -1;
         int64_t pos2 = -1, end2 = -1;
         int64_t r1_aln_pos = -1, r1_phys_beg = -1, r1_phys_end = -1;
+        int64_t r2_aln_pos = -1, r2_aln_end = -1;
         uint8_t strand = 0, strand2 = 0;
         uint8_t mapq = 0, mapq2 = 0, r1_mapq = 0;
         float nm_rate = 0.0f;
@@ -273,6 +274,12 @@ inline ChunkResult process_chunk(
                 rm_r1.r1_aln_pos = aln_pos;
                 rm_r1.r1_mapq = mapq;
                 rm_r1.has_r1 = true;
+            }
+            if ((flg & BAM_FPAIRED) && (flg & BAM_FREAD2) &&
+                !(flg & (BAM_FREAD1 | BAM_FMUNMAP)) && mapq >= STEP1C_MIN_MAPQ &&
+                aln_end > core_beg && aln_pos < core_end) {
+                reads_meta[rid].r2_aln_pos = aln_pos;
+                reads_meta[rid].r2_aln_end = aln_end;
             }
         } else {
             rid = static_cast<uint32_t>(reads_meta.size());
@@ -1203,10 +1210,22 @@ inline ChunkResult process_chunk(
                 auto qit_re = qname_to_id.find(bam_get_qname(rb_ptr.get()));
                 if (qit_re != qname_to_id.end()) re_rid = qit_re->second;
                 cidx.build(rb_ptr.get());
+                const ReadMeta* spanning_mate = nullptr;
+                if (cm.is_paired && (flg & BAM_FPAIRED) && (flg & BAM_FREAD1) &&
+                    !(flg & (BAM_FREAD2 | BAM_FMUNMAP)) && rb_ptr->core.mtid == tid &&
+                    rb_ptr->core.mpos >= 0 && re_rid < reads_meta.size()) {
+                    const auto& rm = reads_meta[re_rid];
+                    if (rm.r2_aln_pos == rb_ptr->core.mpos) spanning_mate = &rm;
+                }
 
                 for (size_t wi_r = active_lo; wi_r < rwins.size(); ++wi_r) {
                     auto& rw = rwins[wi_r];
                     if (rw.core_beg > r_end + 16) break;
+                    // A clipped R1 past the bound cannot suppress R2. Count only R2
+                    // when its accepted alignment spans the window without clips.
+                    if (spanning_mate && rb_ptr->core.pos > rw.core_end + 16 &&
+                        spanning_mate->r2_aln_pos <= rw.core_beg - 6 &&
+                        spanning_mate->r2_aln_end >= rw.core_end + 6) continue;
                     if (r_beg > rw.core_beg - 6 || r_end < rw.core_end + 6) continue;
                     // Deduplicate overlapping paired-end mates symmetrically across strands (skip R2 only when R1 spans core with aligned start <= rw.core_end + 16)
                     if (cm.is_paired && (flg & BAM_FREAD2) && !(flg & BAM_FREAD1) && re_rid != UINT32_MAX && re_rid < reads_meta.size()) {

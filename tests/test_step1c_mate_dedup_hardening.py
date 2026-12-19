@@ -6,9 +6,9 @@ Verifies three edge cases:
 2. Malformed reads carrying both BAM_FREAD1 and BAM_FREAD2 flags (0x40 | 0x80) do not
    deduplicate themselves out of STEP 1C realignment (mixed with 8 normal pairs so STEP 1C
    commits DP=8 on main instead of falling back to STEP 1B).
-3. Left-soft-clipped R1 reads whose aligned start lies past rw.core_end + 16 (so the
-   coordinate-sorted active_lo sweep advances past rw before R1 arrives) do not suppress R2
-   (mixed with 8 normal pairs so STEP 1C commits DP=8 on main instead of falling back).
+3. Left-soft-clipped R1 reads whose aligned start lies past rw.core_end + 16 contribute
+   once with a spanning R2, whether or not unrelated reads advance active_lo. A late
+   R1 can still supply support if the R2 fails an existing eligibility check.
 """
 from __future__ import annotations
 
@@ -70,7 +70,19 @@ def _vcf_body_lines(vcf_path: Path) -> list[str]:
     return [ln for ln in vcf_path.read_text(encoding="utf-8").splitlines() if not ln.startswith("#")]
 
 
-def test_step1c_mate_dedup_hardening_edge_cases(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("with_bystanders", "r2_case"),
+    [
+        pytest.param(True, "spanning", id="with-bystanders"),
+        pytest.param(False, "spanning", id="no-bystanders"),
+        pytest.param(False, "low-mapq", id="some-r2-below-mapq"),
+        pytest.param(False, "duplicate", id="some-r2-duplicate"),
+        pytest.param(False, "short", id="some-r2-do-not-span"),
+    ],
+)
+def test_step1c_mate_dedup_hardening_edge_cases(
+    tmp_path: Path, with_bystanders: bool, r2_case: str
+) -> None:
     rng = random.Random(2026154)
     L = 52_000
     seq = "".join(rng.choice("ACGT") for _ in range(L))
@@ -147,7 +159,7 @@ def test_step1c_mate_dedup_hardening_edge_cases(tmp_path: Path) -> None:
     # r1_phys_beg = 19_960 <= rw.core_beg - 6). Unclipped bystander reads at 20_035 advance
     # active_lo past rw before R1 arrives, so R1 never enters rw.
     # 32 lscp pairs + 8 normal overlapping FR pairs = 40 total (20 ALT, 20 REF).
-    # On main, all 32 lscp R2 reads are still skipped, leaving only the 8 normal pairs (DP=8).
+    # In some templates only the soft-clipped R1 contributes to Step 1C.
     del_lsc_past_pos = 20_000
     for i in range(32):
         is_alt = (i % 2 == 0)
@@ -167,8 +179,17 @@ def test_step1c_mate_dedup_hardening_edge_cases(tmp_path: Path) -> None:
             s2 = seq[r2_pos : r2_pos + rlen]
             c2 = [(0, rlen)]
             tl = 180
+        mapq2 = 60
+        if i in (1, 3, 5, 7):
+            if r2_case == "low-mapq":
+                mapq2 = 1
+            elif r2_case == "duplicate":
+                r2_flg |= 0x400
+            elif r2_case == "short":
+                s2 = s2[:50]
+                c2 = [(0, len(s2))]
         recs.append(_mk_read(f"lscp_{i}", r1_pos, s1, c1, r1_flg, mpos=r2_pos, tlen=(-tl if f1r2 else tl)))
-        recs.append(_mk_read(f"lscp_{i}", r2_pos, s2, c2, r2_flg, mpos=r1_pos, tlen=(tl if f1r2 else -tl)))
+        recs.append(_mk_read(f"lscp_{i}", r2_pos, s2, c2, r2_flg, mapq=mapq2, mpos=r1_pos, tlen=(tl if f1r2 else -tl)))
     for i in range(8):
         is_alt = (i % 2 == 0)
         f1r2 = ((i // 2) % 2 == 0)
@@ -190,9 +211,10 @@ def test_step1c_mate_dedup_hardening_edge_cases(tmp_path: Path) -> None:
             tl = frag_len
         recs.append(_mk_read(f"lnorm_{i}", st, sL, cL, flgL, mpos=r2_st, tlen=tl))
         recs.append(_mk_read(f"lnorm_{i}", r2_st, sR, cR, flgR, mpos=st, tlen=-tl))
-    for j in range(4):
-        bp = del_lsc_past_pos + 35
-        recs.append(_mk_read(f"byst_{j}", bp, seq[bp : bp + rlen], [(0, rlen)], 0x1 | 0x8 | 0x40))
+    if with_bystanders:
+        for j in range(4):
+            bp = del_lsc_past_pos + 35
+            recs.append(_mk_read(f"byst_{j}", bp, seq[bp : bp + rlen], [(0, rlen)], 0x1 | 0x8 | 0x40))
 
     # Background paired-end het 2-bp DEL loci so global INDEL E-gate opens consistently on main and fix.
     for bg_pos in (30_000, 34_000, 38_000, 42_000, 46_000):
@@ -248,5 +270,8 @@ def test_step1c_mate_dedup_hardening_edge_cases(tmp_path: Path) -> None:
         rec = _one_hit(pos0, label)
         s = rec.samples[0]
         assert s["DP"] == 40, f"{label}: expected DP=40, got DP={s['DP']} AD={s['AD']}"
-        assert tuple(s["AD"]) == (20, 20), f"{label}: expected AD=(20,20), got {s['AD']}"
-        assert tuple(rec.info["SAF"]) == (10, 10), f"{label}: expected SAF=(10,10), got {rec.info['SAF']}"
+        # This fixture checks total support when the other mate fails eligibility.
+        if pos0 == del_lsc_past_pos and r2_case != "spanning":
+            continue
+        assert tuple(s["AD"]) == (20, 20), f"{label}: expected AD=20,20, got {s['AD']}"
+        assert tuple(rec.info["SAF"]) == (10, 10), f"{label}: expected SAF=10,10, got {rec.info['SAF']}"

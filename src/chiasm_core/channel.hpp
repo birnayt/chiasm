@@ -225,6 +225,7 @@ inline int hp_ctx_id(int lb, int b, int rb) {
 struct ChannelModel {
     static constexpr int MAX_BQ = 61;
     static constexpr int N_HPB = 14;
+    static constexpr std::array<double, 7> DEFAULT_P_RL = {0.0005, 0.0015, 0.008, 0.980, 0.008, 0.0015, 0.0005};
 
     bool is_paired = false;
     double mean_rlen = 150.0;
@@ -332,7 +333,7 @@ struct ChannelModel {
                 }
                 kappa_rl_hp[s][hb] = 1000.0;
                 for (int b4 = 0; b4 < 4; ++b4) kappa_rl_hp_base[s][hb][b4] = 1000.0;
-                p_rl[s][hb] = {0.0005, 0.0015, 0.008, 0.980, 0.008, 0.0015, 0.0005};
+                p_rl[s][hb] = DEFAULT_P_RL;
                 for (int b4 = 0; b4 < 4; ++b4) p_rl_base[s][hb][b4] = p_rl[s][hb];
             }
             for (int sb = 0; sb < N_STRB; ++sb) {
@@ -1441,20 +1442,39 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             return ll;
         };
 
+        std::array<std::array<double, 7>, 2> p_em_prev = {ChannelModel::DEFAULT_P_RL, ChannelModel::DEFAULT_P_RL};
         std::array<double, 2> k_em_prev = {500.0, 500.0};
         std::array<double, 7> shift_mass = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         for (int hb = 0; hb < ChannelModel::N_HPB; ++hb) {
             const auto& pairs = site_rl_pairs[hb];
-            std::array<double, 7> p_init0 = {0.0005, 0.0015, 0.008, 0.980, 0.008, 0.0015, 0.0005};
-            std::array<double, 7> p_init1 = p_init0;
-            if (hb > 0) {
-                p_init0 = cm.p_rl[0][hb - 1];
-                p_init1 = cm.p_rl[1][hb - 1];
-            }
+            std::array<double, 7> p_init0 = p_em_prev[0];
+            std::array<double, 7> p_init1 = p_em_prev[1];
             double prior_w = (hb == 0) ? 10.0 : 12.0;
             if (pairs.size() < 6) {
-                cm.p_rl[0][hb] = p_init0;
-                cm.p_rl[1][hb] = p_init1;
+                // Without empirical support for this run-length bucket, avoid cascading a clean
+                // short-run kernel (p ~ 1e-6) into uncalibrated homopolymers (L >= 3, where
+                // ChannelModel::indel_err activates homopolymer physics). Preserve higher
+                // empirical slippage from p_em_prev while flooring off-diagonal bins at
+                // ChannelModel::DEFAULT_P_RL, without mutating p_em_prev for dense buckets below.
+                auto apply_sparse_prior = [&](const std::array<double, 7>& prev) {
+                    if (hb < 2) return prev;
+                    std::array<double, 7> out = prev;
+                    double off = 0.0;
+                    for (int o = 0; o < 7; ++o) {
+                        if (o == 3) continue;
+                        double v = std::isfinite(out[o]) ? out[o] : 0.0;
+                        out[o] = std::max(v, ChannelModel::DEFAULT_P_RL[o]);
+                        off += out[o];
+                    }
+                    out[3] = std::max(1e-6, 1.0 - off);
+                    if (off >= 1.0 - 1e-6) {
+                        double inv = 1.0 / (out[3] + off);
+                        for (int o = 0; o < 7; ++o) out[o] *= inv;
+                    }
+                    return out;
+                };
+                cm.p_rl[0][hb] = apply_sparse_prior(p_init0);
+                cm.p_rl[1][hb] = apply_sparse_prior(p_init1);
                 cm.kappa_rl_hp[0][hb] = k_em_prev[0];
                 cm.kappa_rl_hp[1][hb] = k_em_prev[1];
                 for (int s = 0; s < 2; ++s) {
@@ -1584,6 +1604,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             }
             cm.p_rl[0][hb] = p0;
             cm.p_rl[1][hb] = p1;
+            p_em_prev[0] = p0;
+            p_em_prev[1] = p1;
             for (int o = 0; o < 7; ++o) {
                 rl_counts[0][hb][o] = p0[o];
                 rl_counts[1][hb][o] = p1[o];

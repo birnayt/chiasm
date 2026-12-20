@@ -1442,54 +1442,67 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             return ll;
         };
 
+        constexpr double K_PRIOR_BASE = 500.0;
+        constexpr double RW_GAMMA = 0.5;
+        constexpr double RW_TAU0 = 1.0;
+        constexpr double RW_TAU_CAP = 12.0;
         std::array<std::array<double, 7>, 2> p_em_prev = {ChannelModel::DEFAULT_P_RL, ChannelModel::DEFAULT_P_RL};
-        std::array<double, 2> k_em_prev = {500.0, 500.0};
+        std::array<double, 2> k_em_prev = {K_PRIOR_BASE, K_PRIOR_BASE};
+        std::array<double, 2> tau_p = {0.0, 0.0};
+        std::array<double, 2> tau_k = {0.0, 0.0};
         std::array<double, 7> shift_mass = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         for (int hb = 0; hb < ChannelModel::N_HPB; ++hb) {
             const auto& pairs = site_rl_pairs[hb];
-            std::array<double, 7> p_init0 = p_em_prev[0];
-            std::array<double, 7> p_init1 = p_em_prev[1];
+            std::array<std::array<double, 7>, 2> p_init{};
+            std::array<double, 2> k_prior{};
+            // Continuous state-space Dirichlet / Beta-Binomial shrinkage across run length:
+            // as effective null-site evidence tau compounds and decays across sparse/empty
+            // buckets (RW_GAMMA = 0.5 per bucket), the prior smoothly relaxes from
+            // p_em_prev / k_em_prev toward DEFAULT_P_RL / K_PRIOR_BASE. (prior_w, n_it, and
+            // the [2, 11] shift_mass range remain structural by hb.)
+            // Note: every writer to p_em_prev/k_em_prev guarantees finite values in valid
+            // simplex / [2, 5000] ranges, so wp <= 6/7, rs > 0, and rho_pr in [1/5001, 1/3].
+            for (int s = 0; s < 2; ++s) {
+                double t_in = RW_GAMMA * tau_p[s];
+                double wp = t_in / (t_in + RW_TAU0);
+                double rs = 0.0;
+                for (int o = 0; o < 7; ++o) {
+                    p_init[s][o] = wp * p_em_prev[s][o] + (1.0 - wp) * ChannelModel::DEFAULT_P_RL[o];
+                    rs += p_init[s][o];
+                }
+                for (int o = 0; o < 7; ++o) p_init[s][o] /= rs;
+                double tk_in = RW_GAMMA * tau_k[s];
+                double wkp = tk_in / (tk_in + RW_TAU0);
+                double rho_prev = 1.0 / (k_em_prev[s] + 1.0);
+                double rho_base = 1.0 / (K_PRIOR_BASE + 1.0);
+                double rho_pr = wkp * rho_prev + (1.0 - wkp) * rho_base;
+                k_prior[s] = (1.0 - rho_pr) / rho_pr;
+            }
             double prior_w = (hb == 0) ? 10.0 : 12.0;
-            if (pairs.size() < 6) {
-                // Without empirical support for this run-length bucket, avoid cascading a clean
-                // short-run kernel (p ~ 1e-6) into uncalibrated homopolymers (L >= 3, where
-                // ChannelModel::indel_err activates homopolymer physics). Preserve higher
-                // empirical slippage from p_em_prev while flooring off-diagonal bins at
-                // ChannelModel::DEFAULT_P_RL, without mutating p_em_prev for dense buckets below.
-                auto apply_sparse_prior = [&](const std::array<double, 7>& prev) {
-                    if (hb < 2) return prev;
-                    std::array<double, 7> out = prev;
-                    double off = 0.0;
-                    for (int o = 0; o < 7; ++o) {
-                        if (o == 3) continue;
-                        double v = std::isfinite(out[o]) ? out[o] : 0.0;
-                        out[o] = std::max(v, ChannelModel::DEFAULT_P_RL[o]);
-                        off += out[o];
-                    }
-                    out[3] = std::max(1e-6, 1.0 - off);
-                    if (off >= 1.0 - 1e-6) {
-                        double inv = 1.0 / (out[3] + off);
-                        for (int o = 0; o < 7; ++o) out[o] *= inv;
-                    }
-                    return out;
-                };
-                cm.p_rl[0][hb] = apply_sparse_prior(p_init0);
-                cm.p_rl[1][hb] = apply_sparse_prior(p_init1);
-                cm.kappa_rl_hp[0][hb] = k_em_prev[0];
-                cm.kappa_rl_hp[1][hb] = k_em_prev[1];
+            // Exit path 1 of 2 (empty bucket): updates cm.p_rl, p_em_prev, cm.kappa_rl_hp,
+            // k_em_prev, p_rl_base, kappa_rl_hp_base, tau_p, and tau_k consistently.
+            if (pairs.empty()) {
                 for (int s = 0; s < 2; ++s) {
+                    cm.p_rl[s][hb] = p_init[s];
+                    p_em_prev[s] = p_init[s];
+                    cm.kappa_rl_hp[s][hb] = k_prior[s];
+                    k_em_prev[s] = k_prior[s];
                     for (int b4 = 0; b4 < 4; ++b4) {
                         cm.p_rl_base[s][hb][b4] = cm.p_rl[s][hb];
                         cm.kappa_rl_hp_base[s][hb][b4] = cm.kappa_rl_hp[s][hb];
                     }
+                    tau_p[s] *= RW_GAMMA;
+                    tau_k[s] *= RW_GAMMA;
                 }
                 continue;
             }
-            // Initialize p0/p1 from bucket hb's own modal-0 sites (lightly regularized by p_init) and
-            // start ke0/ke1 at a broad uncollapsed dispersion (<= 25) so a clean hb-1 can never trap
-            // a noisy hb in the resp0 == 0 absorbing fixed point!
+            // Initialize p0/p1 from bucket hb's modal-0 sites with smooth empirical-Bayes weight
+            // proportional to (n_m0 - 1) so a single potentially-het site can never self-initialize p0.
+            // Keep ke0/ke1 and internal EM refits bounded by the same K_PRIOR_BASE cap so there is
+            // no step change between initial ke and internal fit_dm_k updates.
             std::array<double, 7> emp0{}, emp1{};
             double em_w0 = 0.0, em_w1 = 0.0;
+            int n_m0 = 0;
             for (const auto& pr : pairs) {
                 int m0_bin = 3, m1_bin = 3, mx0 = -1, mx1 = -1;
                 for (int o = 0; o < 7; ++o) {
@@ -1499,25 +1512,66 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 if (m0_bin == 3 && m1_bin == 3) {
                     for (int o = 0; o < 7; ++o) { emp0[o] += pr.c0[o]; emp1[o] += pr.c1[o]; }
                     em_w0 += pr.n0; em_w1 += pr.n1;
+                    ++n_m0;
                 }
             }
-            std::array<double, 7> p0 = p_init0, p1 = p_init1;
-            if (em_w0 >= 20.0 && em_w1 >= 20.0) {
+            std::array<double, 7> p0 = p_init[0], p1 = p_init[1];
+            if (n_m0 >= 2) {
+                double wm = static_cast<double>(n_m0 - 1) / (static_cast<double>(n_m0 - 1) + 12.0);
                 double s0e = 0.0, s1e = 0.0;
                 for (int o = 0; o < 7; ++o) {
-                    p0[o] = std::max(1e-5, (emp0[o] + 5.0 * p_init0[o]) / (em_w0 + 5.0));
-                    p1[o] = std::max(1e-5, (emp1[o] + 5.0 * p_init1[o]) / (em_w1 + 5.0));
+                    double e0_o = (emp0[o] + 5.0 * p_init[0][o]) / (em_w0 + 5.0);
+                    double e1_o = (emp1[o] + 5.0 * p_init[1][o]) / (em_w1 + 5.0);
+                    p0[o] = std::max(1e-5, wm * e0_o + (1.0 - wm) * p_init[0][o]);
+                    p1[o] = std::max(1e-5, wm * e1_o + (1.0 - wm) * p_init[1][o]);
                     s0e += p0[o]; s1e += p1[o];
                 }
                 for (int o = 0; o < 7; ++o) { p0[o] /= s0e; p1[o] /= s1e; }
             }
-            double ke0 = std::clamp(k_em_prev[0], 2.0, 25.0);
-            double ke1 = std::clamp(k_em_prev[1], 2.0, 25.0);
+            double ke_anchor0 = std::clamp(k_prior[0], 2.0, K_PRIOR_BASE);
+            double ke_anchor1 = std::clamp(k_prior[1], 2.0, K_PRIOR_BASE);
+            double ke0 = ke_anchor0;
+            double ke1 = ke_anchor1;
             double pi0 = 0.90;
             std::vector<double> resp0(pairs.size(), 1.0);
             static constexpr int SH6[6] = {-3, -2, -1, 1, 2, 3};
             static constexpr std::array<double, 7> UNIF7 = {1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7};
             int n_it = (hb <= 1) ? 3 : 8;
+            // Smooth Mosimann Dirichlet-Multinomial concentration estimator (resp0-weighted shrinkage;
+            // removes the ns < 10 and ns < 15 site-count cutoffs while keeping inherited n_r >= 8 and
+            // r > 1e-6 inclusion filters). Every exit clamps prior_k to [2.0, k_max].
+            auto fit_dm_k = [&](int s, int b4_filt, const std::array<double, 7>& mu, double prior_k, double k_max, double* out_rsum = nullptr) -> double {
+                double prior_clamped = std::clamp(prior_k, 2.0, k_max);
+                double v_mu = 0.0;
+                for (int o = 0; o < 7; ++o) v_mu += mu[o] * (1.0 - mu[o]);
+                if (out_rsum) *out_rsum = 0.0;
+                double num = 0.0, den = 0.0, rsum_valid = 0.0;
+                for (size_t i = 0; i < pairs.size(); ++i) {
+                    double r = resp0[i];
+                    if (r <= 1e-6) continue;
+                    const auto& pr = pairs[i];
+                    if (b4_filt >= 0 && pr.b4 != b4_filt) continue;
+                    int n_r = (s == 0) ? pr.n0 : pr.n1;
+                    if (n_r < 8) continue;
+                    const auto& c = (s == 0) ? pr.c0 : pr.c1;
+                    double ss = 0.0;
+                    for (int o = 0; o < 7; ++o) {
+                        double diff = static_cast<double>(c[o]) / n_r - mu[o];
+                        ss += diff * diff;
+                    }
+                    num += r * (n_r * ss - v_mu);
+                    den += r * (n_r - 1) * v_mu;
+                    rsum_valid += r;
+                }
+                if (out_rsum) *out_rsum = rsum_valid;
+                if (rsum_valid <= 0.0) return prior_clamped;
+                double rho_hat = std::clamp(num / den, 1e-4, 0.45);
+                double rho_prior = 1.0 / (prior_clamped + 1.0);
+                double w_s = rsum_valid / (rsum_valid + 12.0);
+                double rho = w_s * rho_hat + (1.0 - w_s) * rho_prior;
+                return std::clamp((1.0 - rho) / rho, 2.0, k_max);
+            };
+            double rsum_final = 0.0;
             for (int it = 0; it < n_it; ++it) {
                 std::array<std::array<double, 7>, 6> h0{}, h1{}, m0{}, m1{};
                 for (int m = 0; m < 6; ++m) {
@@ -1551,36 +1605,20 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 }
                 double s0 = 0.0, s1 = 0.0;
                 for (int o = 0; o < 7; ++o) {
-                    s0 += cnt0[o] + prior_w * p_init0[o];
-                    s1 += cnt1[o] + prior_w * p_init1[o];
+                    s0 += cnt0[o] + prior_w * p_init[0][o];
+                    s1 += cnt1[o] + prior_w * p_init[1][o];
                 }
                 for (int o = 0; o < 7; ++o) {
-                    p0[o] = std::max(1e-6, (cnt0[o] + prior_w * p_init0[o]) / s0);
-                    p1[o] = std::max(1e-6, (cnt1[o] + prior_w * p_init1[o]) / s1);
+                    p0[o] = std::max(1e-6, (cnt0[o] + prior_w * p_init[0][o]) / s0);
+                    p1[o] = std::max(1e-6, (cnt1[o] + prior_w * p_init[1][o]) / s1);
                 }
                 double pi0_prior = 0.90;
                 double pi0_pw = 10.0;
                 pi0 = std::clamp((rsum + pi0_pw * pi0_prior) / (static_cast<double>(pairs.size()) + pi0_pw), 0.25, 0.9999);
+                rsum_final = rsum;
                 if (it == 1 || it == 3 || it == 5) {
-                    auto est_k_em = [&](int s_i, const std::array<double, 7>& mu, double cur_k) -> double {
-                        double vm = 0.0;
-                        for (int o = 0; o < 7; ++o) vm += mu[o] * (1.0 - mu[o]);
-                        if (vm < 1e-6) return cur_k;
-                        double nm = 0.0, dn = 0.0; int ns = 0;
-                        for (size_t i = 0; i < pairs.size(); ++i) {
-                            double r = resp0[i]; if (r <= 1e-6) continue;
-                            int nr = (s_i == 0) ? pairs[i].n0 : pairs[i].n1; if (nr < 8) continue;
-                            const auto& cc = (s_i == 0) ? pairs[i].c0 : pairs[i].c1;
-                            double ss = 0.0;
-                            for (int o = 0; o < 7; ++o) { double df = static_cast<double>(cc[o]) / nr - mu[o]; ss += df * df; }
-                            nm += r * (nr * ss - vm); dn += r * (nr - 1) * vm; ++ns;
-                        }
-                        if (ns < 15 || dn <= 0.0) return cur_k;
-                        double rh = std::clamp(nm / dn, 1e-4, 0.45);
-                        return std::clamp((1.0 - rh) / rh, 2.0, 200.0);
-                    };
-                    ke0 = est_k_em(0, p0, ke0);
-                    ke1 = est_k_em(1, p1, ke1);
+                    ke0 = fit_dm_k(0, -1, p0, ke_anchor0, K_PRIOR_BASE);
+                    ke1 = fit_dm_k(1, -1, p1, ke_anchor1, K_PRIOR_BASE);
                 }
                 if (it == n_it - 1 && hb >= 2 && hb <= 11) {
                     for (size_t i = 0; i < pairs.size(); ++i) {
@@ -1633,42 +1671,16 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     for (int o = 0; o < 7; ++o) cm.p_rl_base[s][hb][b4][o] = std::max(1e-6, (rl_cnt_wc[phys_b][o] + 40.0 * p_pool_avg[o]) / bs);
                 }
             }
-            // Exact Mosimann Dirichlet-Multinomial concentration kappa_rl_hp on resp0-weighted strands
-            auto fit_dm_k = [&](int s, int b4_filt, const std::array<double, 7>& mu, double prior_k, int min_sites) -> double {
-                double v_mu = 0.0;
-                for (int o = 0; o < 7; ++o) v_mu += mu[o] * (1.0 - mu[o]);
-                if (v_mu < 1e-6) return prior_k;
-                double num = 0.0, den = 0.0;
-                int ns = 0;
-                for (size_t i = 0; i < pairs.size(); ++i) {
-                    double r = resp0[i];
-                    if (r <= 1e-6) continue;
-                    const auto& pr = pairs[i];
-                    if (b4_filt >= 0 && pr.b4 != b4_filt) continue;
-                    int n_r = (s == 0) ? pr.n0 : pr.n1;
-                    if (n_r < 8) continue;
-                    const auto& c = (s == 0) ? pr.c0 : pr.c1;
-                    double ss = 0.0;
-                    for (int o = 0; o < 7; ++o) {
-                        double diff = static_cast<double>(c[o]) / n_r - mu[o];
-                        ss += diff * diff;
-                    }
-                    num += r * (n_r * ss - v_mu);
-                    den += r * (n_r - 1) * v_mu;
-                    ++ns;
-                }
-                if (ns < min_sites || den <= 0.0) return prior_k;
-                double rho_hat = std::clamp(num / den, 1e-4, 0.45);
-                double rho_prior = 1.0 / (std::max(2.0, prior_k) + 1.0);
-                double w_s = static_cast<double>(ns) / (static_cast<double>(ns) + 12.0);
-                double rho = w_s * rho_hat + (1.0 - w_s) * rho_prior;
-                return std::clamp((1.0 - rho) / std::max(1e-4, rho), 2.0, 5000.0);
-            };
+            // Exit path 2 of 2 (non-empty bucket): no early return/continue between p_em_prev
+            // and the kappa_rl_hp / tau updates below.
             for (int s = 0; s < 2; ++s) {
-                cm.kappa_rl_hp[s][hb] = fit_dm_k(s, -1, cm.p_rl[s][hb], k_em_prev[s], 10);
+                double rsum_k = 0.0;
+                cm.kappa_rl_hp[s][hb] = fit_dm_k(s, -1, cm.p_rl[s][hb], k_prior[s], 5000.0, &rsum_k);
                 k_em_prev[s] = cm.kappa_rl_hp[s][hb];
+                tau_p[s] = std::min(RW_TAU_CAP, RW_GAMMA * tau_p[s] + rsum_final);
+                tau_k[s] = std::min(RW_TAU_CAP, RW_GAMMA * tau_k[s] + rsum_k);
                 for (int b4 = 0; b4 < 4; ++b4) {
-                    cm.kappa_rl_hp_base[s][hb][b4] = fit_dm_k(s, b4, cm.p_rl_base[s][hb][b4], cm.kappa_rl_hp[s][hb], 10);
+                    cm.kappa_rl_hp_base[s][hb][b4] = fit_dm_k(s, b4, cm.p_rl_base[s][hb][b4], cm.kappa_rl_hp[s][hb], 5000.0);
                 }
             }
         }

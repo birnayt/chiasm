@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -114,15 +115,54 @@ inline int local_tandem_repeat_len(const std::string& ref, size_t anchor_idx) {
     return max_rep;
 }
 
+inline int str_repeat_copies(const std::string& ref, size_t anchor_idx, int* out_unit = nullptr) {
+    size_t n = ref.size();
+    size_t p = anchor_idx + 1;
+    if (p + 5 >= n) return 0;
+    char c0 = std::toupper(static_cast<unsigned char>(ref[anchor_idx]));
+    char c1 = std::toupper(static_cast<unsigned char>(ref[p]));
+    if (base2idx(c1) < 0) return 0;
+    int best_cp = 0, best_u = 0;
+    for (size_t u = 2; u <= 4 && p + 3 * u <= n; ++u) {
+        if (std::toupper(static_cast<unsigned char>(ref[p + u])) != c1) continue;
+        if (std::toupper(static_cast<unsigned char>(ref[p + u - 1])) == c0) continue;
+        bool all_same = true;
+        for (size_t j = 1; j < u; ++j) {
+            if (std::toupper(static_cast<unsigned char>(ref[p + j])) != c1) { all_same = false; break; }
+        }
+        if (all_same) continue;
+        size_t k = p + u;
+        size_t lim = std::min(n, p + 80);
+        while (k < lim && std::toupper(static_cast<unsigned char>(ref[k])) ==
+                          std::toupper(static_cast<unsigned char>(ref[p + ((k - p) % u)]))) ++k;
+        int cp = static_cast<int>((k - p) / u);
+        if (cp >= 3 && cp > best_cp) { best_cp = cp; best_u = static_cast<int>(u); }
+    }
+    if (out_unit) *out_unit = best_u;
+    return best_cp;
+}
+
+inline int str_bucket(int copies) {
+    if (copies <= 5) return 0;
+    if (copies <= 9) return 1;
+    return 2;
+}
+
 inline int hp_bucket(int hp_len) {
     if (hp_len <= 1) return 0;
     if (hp_len == 2) return 1;
     if (hp_len == 3) return 2;
     if (hp_len == 4) return 3;
     if (hp_len == 5) return 4;
-    if (hp_len <= 7) return 5;
-    if (hp_len <= 9) return 6;
-    return 7;
+    if (hp_len == 6) return 5;
+    if (hp_len == 7) return 6;
+    if (hp_len == 8) return 7;
+    if (hp_len == 9) return 8;
+    if (hp_len == 10) return 9;
+    if (hp_len == 11) return 10;
+    if (hp_len == 12) return 11;
+    if (hp_len <= 15) return 12;
+    return 13;
 }
 
 inline void left_normalize_allele(const std::string& chrom_ref, int64_t chrom_offset,
@@ -176,9 +216,15 @@ inline std::vector<double> pava_nonincreasing(const std::vector<double>& y, cons
     return out;
 }
 
+inline int hp_ctx_id(int lb, int b, int rb) {
+    if (lb < 0 || lb >= 4 || b < 0 || b >= 4 || rb < 0 || rb >= 4) return -1;
+    if (lb == b || rb == b) return -1;
+    return lb * 16 + b * 4 + rb;
+}
+
 struct ChannelModel {
     static constexpr int MAX_BQ = 61;
-    static constexpr int N_HPB = 8;
+    static constexpr int N_HPB = 14;
 
     bool is_paired = false;
     double mean_rlen = 150.0;
@@ -231,12 +277,33 @@ struct ChannelModel {
     std::array<std::array<std::array<double, 4>, N_HPB>, 2> kappa_ins_hp_base{};
     std::array<std::array<double, N_HPB>, 2> kappa_del_hp{};
     std::array<std::array<double, N_HPB>, 2> kappa_ins_hp{};
+    static constexpr int N_CTX_HPB = 5;
+    std::array<std::array<std::array<double, 64>, N_CTX_HPB>, 2> e_del_hp_ctx{};
+    std::array<std::array<std::array<double, 64>, N_CTX_HPB>, 2> e_ins_hp_ctx{};
+    std::array<std::array<std::array<double, 64>, N_CTX_HPB>, 2> kappa_del_hp_ctx{};
+    std::array<std::array<std::array<double, 64>, N_CTX_HPB>, 2> kappa_ins_hp_ctx{};
+    std::array<std::array<std::array<uint8_t, 64>, N_CTX_HPB>, 2> has_hp_ctx{};
     std::array<std::array<std::array<double, 7>, N_HPB>, 2> p_rl{};
     std::array<std::array<std::array<std::array<double, 7>, 4>, N_HPB>, 2> p_rl_base{};
+    std::array<std::array<double, N_HPB>, 2> kappa_rl_hp{};
+    std::array<std::array<std::array<double, 4>, N_HPB>, 2> kappa_rl_hp_base{};
+    std::array<double, 7> w_shift_hp = {0.035, 0.115, 0.350, 0.0, 0.350, 0.115, 0.035};
+    static constexpr int N_STRB = 3;
+    std::array<std::array<double, N_STRB>, 2> e_del_str{};
+    std::array<std::array<double, N_STRB>, 2> e_ins_str{};
+    std::array<std::array<double, N_STRB>, 2> kappa_del_str{};
+    std::array<std::array<double, N_STRB>, 2> kappa_ins_str{};
 
     inline double prl_at(int s, int hb, int b4, int d_idx) const {
         if (b4 >= 0 && b4 < 4) return p_rl_base[s][hb][b4][d_idx];
         return p_rl[s][hb][d_idx];
+    }
+
+    inline double kappa_rl_at(int strand, int hp_len, int b4 = -1) const {
+        int s = strand ? 1 : 0;
+        int hb = hp_bucket(std::max(1, hp_len));
+        if (b4 >= 0 && b4 < 4) return kappa_rl_hp_base[s][hb][b4];
+        return kappa_rl_hp[s][hb];
     }
 
     double eps_chim = 0.002;
@@ -254,8 +321,23 @@ struct ChannelModel {
                 e_del_hp[s][hb] = 0.0005; e_ins_hp[s][hb] = 0.0005;
                 for (int b4 = 0; b4 < 4; ++b4) { e_del_hp_base[s][hb][b4] = 0.0005; e_ins_hp_base[s][hb][b4] = 0.0005; kappa_del_hp_base[s][hb][b4] = 1000.0; kappa_ins_hp_base[s][hb][b4] = 1000.0; }
                 kappa_del_hp[s][hb] = 1000.0; kappa_ins_hp[s][hb] = 1000.0;
+                if (hb < N_CTX_HPB) {
+                    for (int c = 0; c < 64; ++c) {
+                        e_del_hp_ctx[s][hb][c] = 0.0005;
+                        e_ins_hp_ctx[s][hb][c] = 0.0005;
+                        kappa_del_hp_ctx[s][hb][c] = 1000.0;
+                        kappa_ins_hp_ctx[s][hb][c] = 1000.0;
+                        has_hp_ctx[s][hb][c] = 0;
+                    }
+                }
+                kappa_rl_hp[s][hb] = 1000.0;
+                for (int b4 = 0; b4 < 4; ++b4) kappa_rl_hp_base[s][hb][b4] = 1000.0;
                 p_rl[s][hb] = {0.0005, 0.0015, 0.008, 0.980, 0.008, 0.0015, 0.0005};
                 for (int b4 = 0; b4 < 4; ++b4) p_rl_base[s][hb][b4] = p_rl[s][hb];
+            }
+            for (int sb = 0; sb < N_STRB; ++sb) {
+                e_del_str[s][sb] = 0.002; e_ins_str[s][sb] = 0.002;
+                kappa_del_str[s][sb] = 200.0; kappa_ins_str[s][sb] = 200.0;
             }
         }
     }
@@ -272,6 +354,23 @@ struct ChannelModel {
         if (bq == 255 || bq < 0) return std::clamp(e_sub_mean[s] / 3.0, 1e-5, 0.25);
         int q = std::clamp(bq, 0, MAX_BQ - 1);
         return std::clamp(e_sub_bq[s][q] / 3.0, 1e-5, 0.25);
+    }
+
+    inline double indel_err_ctx(int strand, int hp_len, int indel_len, bool is_pure_hp, int hp_base, int ctx) const {
+        int s = strand ? 1 : 0;
+        int b = hp_bucket(hp_len);
+        if (is_pure_hp && b < N_CTX_HPB && ctx >= 0 && ctx < 64 && has_hp_ctx[s][b][ctx] && std::abs(indel_len) == 1) {
+            return (indel_len < 0) ? e_del_hp_ctx[s][b][ctx] : e_ins_hp_ctx[s][b][ctx];
+        }
+        return indel_err(strand, hp_len, indel_len, is_pure_hp, hp_base);
+    }
+    inline double indel_kappa_ctx(int strand, int hp_len, int indel_len, bool is_pure_hp, int hp_base, int ctx) const {
+        int s = strand ? 1 : 0;
+        int b = hp_bucket(hp_len);
+        if (is_pure_hp && b < N_CTX_HPB && ctx >= 0 && ctx < 64 && has_hp_ctx[s][b][ctx] && std::abs(indel_len) == 1) {
+            return (indel_len < 0) ? kappa_del_hp_ctx[s][b][ctx] : kappa_ins_hp_ctx[s][b][ctx];
+        }
+        return indel_kappa(strand, hp_len, indel_len, hp_base);
     }
 
     inline double hp_slip_rate(int hp_len) const {
@@ -299,6 +398,22 @@ struct ChannelModel {
         return std::clamp(base_e * std::pow(decay, std::min(8, abs_l - 1)), 1e-5, 0.30);
     }
 
+    inline double str_indel_err(int strand, int copies, int indel_len, int unit) const {
+        int s = strand ? 1 : 0;
+        int sb = str_bucket(copies);
+        double base_e = (indel_len < 0) ? e_del_str[s][sb] : e_ins_str[s][sb];
+        int step = std::max(1, (std::abs(indel_len) + std::max(1, unit) - 1) / std::max(1, unit));
+        double decay = indel_len_decay();
+        if (step <= 1) return std::clamp(base_e, 1e-5, 0.35);
+        return std::clamp(base_e * std::pow(decay, std::min(6, step - 1)), 1e-5, 0.25);
+    }
+
+    inline double str_indel_kappa(int strand, int copies, int indel_len) const {
+        int s = strand ? 1 : 0;
+        int sb = str_bucket(copies);
+        return (indel_len < 0) ? kappa_del_str[s][sb] : kappa_ins_str[s][sb];
+    }
+
     inline double indel_kappa(int strand, int hp_len, int indel_len, int hp_base = -1) const {
         int s = strand ? 1 : 0;
         int b = hp_bucket(hp_len);
@@ -324,10 +439,10 @@ struct ChannelModel {
            << " sub(+/-)=" << e_sub_mean[0] << "/" << e_sub_mean[1]
            << " ins(+/-)=" << e_ins_mean[0] << "/" << e_ins_mean[1]
            << " del(+/-)=" << e_del_mean[0] << "/" << e_del_mean[1] << "\n"
-           << "  HP-DEL:   L1=" << e_del_hp[0][0] << "(k=" << kappa_del_hp[0][0] << ")"
-           << " L4=" << e_del_hp[0][3] << "(k=" << kappa_del_hp[0][3] << ")"
-           << " L6-7=" << e_del_hp[0][5] << "(k=" << kappa_del_hp[0][5] << ")"
-           << " L10+=" << e_del_hp[0][7] << "(k=" << kappa_del_hp[0][7] << ")\n"
+           << "  HP-DEL:   L1=" << e_del_hp[0][hp_bucket(1)] << "(k=" << kappa_del_hp[0][hp_bucket(1)] << ")"
+           << " L4=" << e_del_hp[0][hp_bucket(4)] << "(k=" << kappa_del_hp[0][hp_bucket(4)] << ")"
+           << " L6-7=" << e_del_hp[0][hp_bucket(6)] << "(k=" << kappa_del_hp[0][hp_bucket(6)] << ")"
+           << " L10=" << e_del_hp[0][hp_bucket(10)] << "(k=" << kappa_del_hp[0][hp_bucket(10)] << ")\n"
            << "  SF-BB:    kappa_sub(+/-)=" << kappa_sub[0] << "/" << kappa_sub[1]
            << " PAVA(Q20/Q30/Q38)=" << e_sub_bq[0][20] << "/" << e_sub_bq[0][30] << "/" << e_sub_bq[0][38] << "\n"
            << "  Physics:  eps_chim=" << eps_chim << " sigma_pos=" << sigma_pos
@@ -380,7 +495,7 @@ inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, doub
     for (size_t i = 0; i < kn.size(); ++i) {
         double r = resp[i];
         int k = kn[i].first, n = kn[i].second;
-        if (r < 0.5 || n < 8) continue;
+        if (r <= 1e-6 || n < 8) continue;
         double f = static_cast<double>(k) / n;
         double w = r * n;
         wsum_eff += w * (static_cast<double>(n - 1) / n);
@@ -544,7 +659,19 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             // Quick heterozygosity check on low-depth candidate contigs: a diploid contig with uneven depth
             // still carries balanced ~50% VAF hets, whereas a true hemizygous contig (male chrX/chrY) does not.
             auto has_diploid_het_signal = [&](const CtgInfo& ci) -> bool {
-                int n_het = 0, n_hom = 0;
+                // Depth- and error-rate-invariant 4-base Beta-Binomial EM comparing haploid
+                // (Ref + Hom, jointly fitting pi_hom and untruncated e_tot) against nested diploid
+                // (Ref + Hom + Het(p=0.5)) using exact max-of-3 non-ref allele error distribution.
+                struct TriKey {
+                    uint16_t k_max, k_tot, n;
+                    bool operator<(const TriKey& o) const {
+                        if (n != o.n) return n < o.n;
+                        if (k_max != o.k_max) return k_max < o.k_max;
+                        return k_tot < o.k_tot;
+                    }
+                };
+                std::map<TriKey, int> hist;
+                int64_t n_scan = 0;
                 Bam1Ptr pb(bam_init1());
                 for (int pi = 0; pi < 4; ++pi) {
                     int64_t wlen = std::min<int64_t>(8000, ci.clen);
@@ -553,7 +680,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     char* rs = faidx_fetch_seq(fai.get(), ci.name.c_str(), s, s + wlen - 1, &fl);
                     if (!rs || fl < 100) { free(rs); continue; }
                     std::string rbuf(rs, fl); free(rs);
-                    std::vector<uint16_t> dp_v(fl, 0), mm_v(fl, 0);
+                    std::vector<std::array<uint16_t, 4>> bc(fl);
                     HtsItrPtr it(sam_itr_queryi(idx.get(), ci.tid, s, s + fl));
                     int n_r = 0;
                     while (it && sam_itr_next(fp.get(), it.get(), pb.get()) >= 0) {
@@ -567,11 +694,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                                 int64_t b0 = std::max(rp, s), e0 = std::min(rp + ol, s + fl);
                                 for (int64_t p = b0; p < e0; ++p) {
                                     int qb = bam_base2idx(bam_seqi(sq, qp + (int)(p - rp)));
-                                    int rb = base2idx(rbuf[(size_t)(p - s)]);
-                                    if (qb >= 0 && rb >= 0 && dp_v[(size_t)(p - s)] < 60000) {
-                                        dp_v[(size_t)(p - s)]++;
-                                        if (qb != rb) mm_v[(size_t)(p - s)]++;
-                                    }
+                                    if (qb >= 0 && bc[(size_t)(p - s)][qb] < 60000) bc[(size_t)(p - s)][qb]++;
                                 }
                                 rp += ol; qp += ol;
                             } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) qp += ol;
@@ -580,14 +703,122 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                         if (++n_r >= 2000) break;
                     }
                     for (int i = 0; i < fl; ++i) {
-                        if (dp_v[i] >= 12) {
-                            double af = static_cast<double>(mm_v[i]) / dp_v[i];
-                            if (af >= 0.30 && af <= 0.70) ++n_het;
-                            else if (af >= 0.85) ++n_hom;
+                        int rb = base2idx(rbuf[i]);
+                        if (rb < 0) continue;
+                        uint32_t n32 = bc[i][0] + bc[i][1] + bc[i][2] + bc[i][3];
+                        if (n32 < 4) continue;
+                        uint16_t n = static_cast<uint16_t>(std::min<uint32_t>(n32, 60000u));
+                        uint16_t km = 0, kt = 0;
+                        for (int b = 0; b < 4; ++b) {
+                            if (b == rb) continue;
+                            kt = static_cast<uint16_t>(std::min<uint32_t>(60000u, kt + bc[i][b]));
+                            if (bc[i][b] > km) km = bc[i][b];
                         }
+                        hist[{km, kt, n}]++;
+                        ++n_scan;
                     }
                 }
-                return (n_het >= 4 && (n_het * 4 >= (n_het + n_hom)));
+                if (n_scan < 100 || hist.empty()) return false;
+
+                auto lse2 = [](double a, double b) -> double {
+                    return (a > b) ? (a + std::log1p(std::exp(b - a))) : (b + std::log1p(std::exp(a - b)));
+                };
+                auto lse3 = [&](double a, double b, double c) -> double { return lse2(lse2(a, b), c); };
+                auto log_bb = [](int k, int n, double a, double b) -> double {
+                    return std::lgamma(n + 1.0) - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0)
+                         + std::lgamma(k + a) + std::lgamma(n - k + b) - std::lgamma(n + a + b)
+                         - std::lgamma(a) - std::lgamma(b) + std::lgamma(a + b);
+                };
+                auto log_max3_bin = [](int k, int n, double p) -> double {
+                    if (k == 0) return n * std::log(std::max(1e-9, 1.0 - std::min(0.75, 3.0 * p)));
+                    double lp = std::log(p), l1p = std::log(1.0 - p);
+                    double lgn1 = std::lgamma(n + 1.0);
+                    if (k <= 30 && n <= 200) {
+                        double cdf_prev = 0.0;
+                        for (int j = 0; j < k; ++j) {
+                            cdf_prev += std::exp(lgn1 - std::lgamma(j + 1.0) - std::lgamma(n - j + 1.0) + j * lp + (n - j) * l1p);
+                        }
+                        double pmf_k = std::exp(lgn1 - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0) + k * lp + (n - k) * l1p);
+                        double cdf_k = std::min(1.0, cdf_prev + pmf_k);
+                        double p_max = pmf_k * (cdf_k * cdf_k + cdf_k * cdf_prev + cdf_prev * cdf_prev);
+                        if (p_max > 1e-300) return std::log(p_max);
+                    }
+                    return std::log(3.0) + lgn1 - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0) + k * lp + (n - k) * l1p;
+                };
+
+                std::vector<std::pair<TriKey, int>> items(hist.begin(), hist.end());
+                double tot_k = 0.0, tot_n = 0.0;
+                for (const auto& kv : items) {
+                    tot_k += static_cast<double>(kv.second) * kv.first.k_tot;
+                    tot_n += static_cast<double>(kv.second) * kv.first.n;
+                }
+                double e_tot = std::clamp((tot_k + 1.0) / (tot_n + 100.0), 1e-3, 0.25);
+                double pi_h = 1e-3;
+                for (int it_em = 0; it_em < 10; ++it_em) {
+                    double e_sub = std::clamp(e_tot / 3.0, 5e-4, 0.10);
+                    double p_hom = std::clamp(1.0 - e_tot, 0.65, 0.995);
+                    double ah = 40.0 * p_hom, bh = 40.0 * (1.0 - p_hom);
+                    double l0 = std::log(1.0 - pi_h), l1 = std::log(pi_h);
+                    double s1 = 0.0, rk = 0.0, rn = 0.0;
+                    for (const auto& kv : items) {
+                        double a = l0 + log_max3_bin(kv.first.k_max, kv.first.n, e_sub);
+                        double b = l1 + log_bb(kv.first.k_max, kv.first.n, ah, bh);
+                        double m = lse2(a, b);
+                        double r1 = std::exp(b - m), r0 = 1.0 - r1;
+                        double w = static_cast<double>(kv.second);
+                        s1 += w * r1;
+                        rk += w * r0 * kv.first.k_tot;
+                        rn += w * r0 * kv.first.n;
+                    }
+                    double next_pi = std::clamp(s1 / static_cast<double>(n_scan), 1e-6, 0.20);
+                    double next_e  = std::clamp((rk + 1.0) / (rn + 100.0), 1e-3, 0.25);
+                    bool conv = (it_em >= 2 && std::abs(next_pi - pi_h) < 1e-5 && std::abs(next_e - e_tot) < 1e-5);
+                    pi_h = next_pi; e_tot = next_e;
+                    if (conv) break;
+                }
+
+                double e_sub = std::clamp(e_tot / 3.0, 5e-4, 0.10);
+                double p_hom = std::clamp(1.0 - e_tot, 0.65, 0.995);
+                double ah = 40.0 * p_hom, bh = 40.0 * (1.0 - p_hom);
+                std::vector<double> ll_ref(items.size()), ll_hom(items.size()), ll_het(items.size());
+                for (size_t i = 0; i < items.size(); ++i) {
+                    int km = items[i].first.k_max, nn = items[i].first.n;
+                    ll_ref[i] = log_max3_bin(km, nn, e_sub);
+                    ll_hom[i] = log_bb(km, nn, ah, bh);
+                    ll_het[i] = log_bb(km, nn, 20.0, 20.0);
+                }
+
+                double pi_hom_d = pi_h, pi_het_d = 1e-3;
+                for (int it_em = 0; it_em < 15; ++it_em) {
+                    double l0 = std::log(std::max(1e-9, 1.0 - pi_hom_d - pi_het_d));
+                    double l1 = std::log(pi_hom_d), l2 = std::log(pi_het_d);
+                    double s1 = 0.0, s2 = 0.0;
+                    for (size_t i = 0; i < items.size(); ++i) {
+                        double a = l0 + ll_ref[i], b = l1 + ll_hom[i], c = l2 + ll_het[i];
+                        double m = lse3(a, b, c);
+                        double w = static_cast<double>(items[i].second);
+                        s1 += w * std::exp(b - m);
+                        s2 += w * std::exp(c - m);
+                    }
+                    double n1 = std::clamp(s1 / static_cast<double>(n_scan), 1e-6, 0.20);
+                    double n2 = std::clamp(s2 / static_cast<double>(n_scan), 1e-6, 0.20);
+                    bool conv = (it_em >= 2 && std::abs(n1 - pi_hom_d) < 1e-5 && std::abs(n2 - pi_het_d) < 1e-5);
+                    pi_hom_d = n1; pi_het_d = n2;
+                    if (conv) break;
+                }
+
+                constexpr double CONTIG_BAR = 6.907755; // ln(1000) contig-level Bayes factor
+                constexpr double SITE_CAP   = CONTIG_BAR / 2.5; // >= 3 independent het loci (immune to <= 2 paralogs)
+                double lh0 = std::log(1.0 - pi_h), lh1 = std::log(pi_h);
+                double ld0 = std::log(std::max(1e-9, 1.0 - pi_hom_d - pi_het_d));
+                double ld1 = std::log(pi_hom_d), ld2 = std::log(pi_het_d);
+                double llr = 0.0;
+                for (size_t i = 0; i < items.size(); ++i) {
+                    double mh = lse2(lh0 + ll_ref[i], lh1 + ll_hom[i]);
+                    double md = lse3(ld0 + ll_ref[i], ld1 + ll_hom[i], ld2 + ll_het[i]);
+                    llr += static_cast<double>(items[i].second) * std::min(SITE_CAP, md - mh);
+                }
+                return llr >= CONTIG_BAR;
             };
 
             std::vector<double> auto_dps;
@@ -690,9 +921,11 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     std::array<std::vector<std::pair<int,int>>, 2> sub_kn;
     std::array<std::array<std::vector<std::pair<int,int>>, ChannelModel::N_HPB>, 2> del_kn, ins_kn;
     std::array<std::array<std::array<std::vector<std::pair<int, int>>, 4>, ChannelModel::N_HPB>, 2> del_kn_b, ins_kn_b;
+    std::array<std::array<std::array<std::vector<std::pair<int, int>>, 64>, ChannelModel::N_CTX_HPB>, 2> del_kn_ctx, ins_kn_ctx;
     std::array<std::array<std::array<double, 7>, ChannelModel::N_HPB>, 2> rl_counts{};
-    struct SiteRL { int k_ind; int n_ind; int b4; std::array<int, 7> cnt; };
-    std::array<std::array<std::vector<SiteRL>, ChannelModel::N_HPB>, 2> site_rls;
+    struct SiteRLPair { int n0; int n1; int b4; std::array<int, 7> c0; std::array<int, 7> c1; };
+    std::array<std::vector<SiteRLPair>, ChannelModel::N_HPB> site_rl_pairs;
+    std::array<std::array<std::vector<std::pair<int,int>>, ChannelModel::N_STRB>, 2> str_del_kn, str_ins_kn;
     std::array<double, 2> tot_sub_mm = {0, 0}, tot_ins = {0, 0}, tot_del = {0, 0}, tot_bases = {0, 0};
     int64_t n_highdp_bio = 0, n_highdp_str_art = 0;
     std::vector<double> hom_bleeds;
@@ -722,7 +955,9 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
 
         HtsItrPtr it(sam_itr_queryi(idx.get(), w.tid, w.beg, w_end_eff));
         int ret = 0;
+        int64_t win_bases = 0;
         while (it && (ret = sam_itr_next(fp.get(), it.get(), b.get())) >= 0) {
+            if (b->core.qual == 0) continue;
             uint16_t flg = b->core.flag;
             if (flg & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
             int qlen = b->core.l_qseq;
@@ -784,7 +1019,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                         }
                     }
                     rpos += ol; qpos += ol;
-                } else if (op == BAM_CINS && ol <= 10 && qpos + ol <= qlen) {
+                } else if (op == BAM_CINS && ol < 50 && qpos + ol <= qlen) {
                     read_edits += ol;
                     int64_t anchor = rpos - 1;
                     if (anchor >= w.beg && anchor < w_end_eff - 1) {
@@ -803,7 +1038,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                         }
                     }
                     qpos += ol;
-                } else if (op == BAM_CDEL && ol <= 10) {
+                } else if (op == BAM_CDEL && ol < 50) {
                     read_edits += ol;
                     int64_t anchor = rpos - 1;
                     if (anchor >= w.beg && anchor + 1 + ol <= w_end_eff) {
@@ -837,6 +1072,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             if (read_aligned >= 50 && nm_rates.size() < 100000) {
                 nm_rates.push_back(static_cast<double>(read_edits) / read_aligned);
             }
+            win_bases += read_aligned;
+            if (win_bases >= 5000000) break;
         }
         if (ret < -1) throw std::runtime_error("Corrupt or truncated alignment stream during Pass-0 calibration");
 
@@ -859,8 +1096,25 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             bool bulk_site = (static_cast<double>(mm) / dp < 0.22 && static_cast<double>(dl0 + dl1 + in0 + in1) / dp < 0.28);
             if (bulk_site) is_bulk_ref[i] = 1;
 
+            if (is_run_start && run_l <= 2 && i + 6 < W) {
+                int scp = str_repeat_copies(ref, i);
+                if (scp >= 3) {
+                    int sb = str_bucket(scp);
+                    if (d0 >= 6 && str_del_kn[0][sb].size() < 4000) {
+                        str_del_kn[0][sb].push_back({std::min(dl0, d0), d0});
+                        str_ins_kn[0][sb].push_back({std::min(in0, d0), d0});
+                    }
+                    if (d1 >= 6 && str_del_kn[1][sb].size() < 4000) {
+                        str_del_kn[1][sb].push_back({std::min(dl1, d1), d1});
+                        str_ins_kn[1][sb].push_back({std::min(in1, d1), d1});
+                    }
+                }
+            }
             if (is_run_start || (i & 3) == 0) {
                 int b_next = is_run_start ? base2idx(ref[i + 1]) : -1;
+                int b_prev = is_run_start ? base2idx(ref[i]) : -1;
+                int b_after = (is_run_start && i + 1 + static_cast<size_t>(run_l) < W) ? base2idx(ref[i + 1 + static_cast<size_t>(run_l)]) : -1;
+                int ctx_id = (is_run_start && hb < ChannelModel::N_CTX_HPB) ? hp_ctx_id(b_prev, b_next, b_after) : -1;
                 if (d0 >= 6) {
                     int dk0 = std::min(dl0, d0), ik0 = std::min(in0, d0);
                     del_kn[0][hb].push_back({dk0, d0});
@@ -868,6 +1122,10 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     if (b_next >= 0 && del_kn_b[0][hb][b_next].size() < 4000) {
                         del_kn_b[0][hb][b_next].push_back({dk0, d0});
                         ins_kn_b[0][hb][b_next].push_back({ik0, d0});
+                    }
+                    if (ctx_id >= 0 && del_kn_ctx[0][hb][ctx_id].size() < 800) {
+                        del_kn_ctx[0][hb][ctx_id].push_back({dk0, d0});
+                        ins_kn_ctx[0][hb][ctx_id].push_back({ik0, d0});
                     }
                 }
                 if (d1 >= 6) {
@@ -878,23 +1136,25 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                         del_kn_b[1][hb][b_next].push_back({dk1, d1});
                         ins_kn_b[1][hb][b_next].push_back({ik1, d1});
                     }
+                    if (ctx_id >= 0 && del_kn_ctx[1][hb][ctx_id].size() < 800) {
+                        del_kn_ctx[1][hb][ctx_id].push_back({dk1, d1});
+                        ins_kn_ctx[1][hb][ctx_id].push_back({ik1, d1});
+                    }
                 }
                 // Consistent p_rl numerator & denominator over all non-fixed-alt run anchors
                 // (never trims high-slippage homopolymers < 0.75, avoiding null-tail bias!)
                 double ind_frac = static_cast<double>(dl0 + dl1 + in0 + in1) / std::max(1, dp);
                 if (dp >= 12 && ind_frac >= 0.75 && hom_ind_bleeds.size() < 2000) hom_ind_bleeds.push_back(1.0 - ind_frac);
-                bool non_fixed_indel = (ind_frac < 0.75);
-                if (non_fixed_indel) {
-                    if (d0 >= 6 && site_rls[0][hb].size() < 4000) {
-                        std::array<int, 7> c0{};
-                        for (int d = 0; d < 7; ++d) c0[d] = (d == 3) ? std::max(0, d0 - dl0 - in0) : anchor_rl_s0[i][d];
-                        site_rls[0][hb].push_back({dl0 + in0, d0, b_next, c0});
+                if ((d0 >= 4 || d1 >= 4) && site_rl_pairs[hb].size() < 4000) {
+                    std::array<int, 7> c0{}, c1{};
+                    int sum_off0 = 0, sum_off1 = 0;
+                    for (int d = 0; d < 7; ++d) if (d != 3) {
+                        c0[d] = anchor_rl_s0[i][d]; sum_off0 += c0[d];
+                        c1[d] = anchor_rl_s1[i][d]; sum_off1 += c1[d];
                     }
-                    if (d1 >= 6 && site_rls[1][hb].size() < 4000) {
-                        std::array<int, 7> c1{};
-                        for (int d = 0; d < 7; ++d) c1[d] = (d == 3) ? std::max(0, d1 - dl1 - in1) : anchor_rl_s1[i][d];
-                        site_rls[1][hb].push_back({dl1 + in1, d1, b_next, c1});
-                    }
+                    c0[3] = std::max(0, d0 - sum_off0);
+                    c1[3] = std::max(0, d1 - sum_off1);
+                    site_rl_pairs[hb].push_back({std::max(d0, sum_off0), std::max(d1, sum_off1), b_next, c0, c1});
                 }
             }
             if (d0 >= 12 && d1 >= 12) {
@@ -1075,42 +1335,334 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 }
                 prev_i_b[b4] = cm.e_ins_hp_base[s][hb][b4];
             }
-
-            double mu_tot = std::clamp(cm.e_del_hp[s][hb] + cm.e_ins_hp[s][hb], 1e-4, 0.45);
-            double w_het_rl = std::clamp(1.0 - 4.0 * mu_tot, 0.0, 1.0);
-            std::array<std::array<double, 7>, 4> rl_cnt_b{};
-            std::array<int, 4> rl_nsites_b = {0, 0, 0, 0};
-            for (const auto& srl : site_rls[s][hb]) {
-                int k_r = std::min(srl.k_ind, srl.n_ind), n_r = srl.n_ind;
-                double mu_use = (srl.b4 >= 0 && srl.b4 < 4)
-                    ? std::clamp(cm.e_del_hp_base[s][hb][srl.b4] + cm.e_ins_hp_base[s][hb][srl.b4], 1e-4, 0.48)
-                    : mu_tot;
-                double wh_use = std::clamp(1.0 - 4.0 * mu_use, 0.0, 1.0);
-                double resp_null = 1.0;
-                if (wh_use > 1e-3 && n_r >= 6) {
-                    double ll0 = std::log(0.95) + k_r * std::log(mu_use) + (n_r - k_r) * std::log(1.0 - mu_use);
-                    double ll_h = std::log(0.05 * wh_use) + n_r * std::log(0.5);
-                    double m = std::max(ll0, ll_h);
-                    resp_null = std::exp(ll0 - m) / (std::exp(ll0 - m) + std::exp(ll_h - m));
+            if (hb < ChannelModel::N_CTX_HPB) {
+                for (int c = 0; c < 64; ++c) {
+                    int b4 = (c >> 2) & 3;
+                    int lb = (c >> 4) & 3;
+                    int rb = c & 3;
+                    if (lb == b4 || rb == b4) continue;
+                    const auto& dkv = del_kn_ctx[s][hb][c];
+                    const auto& ikv = ins_kn_ctx[s][hb][c];
+                    if (dkv.size() >= 10) {
+                        double dm_c = cm.e_del_hp_base[s][hb][b4];
+                        double dk_c = estimate_bb_kappa(dkv, dm_c, dm_c);
+                        double n_reads_c = 0.0;
+                        for (const auto& pr : dkv) n_reads_c += pr.second;
+                        auto shrink_k = [](double ko, double kp, double ne, double n0) {
+                            double ro = 1.0 / (1.0 + std::max(1.0, ko));
+                            double rp = 1.0 / (1.0 + std::max(1.0, kp));
+                            double w = ne / (ne + n0);
+                            double r = std::clamp(w * ro + (1.0 - w) * rp, 1e-4, 0.25);
+                            return std::clamp((1.0 - r) / r, 8.0, 5000.0);
+                        };
+                        double w_c = n_reads_c / (n_reads_c + 200.0);
+                        cm.e_del_hp_ctx[s][hb][c] = std::clamp(w_c * dm_c + (1.0 - w_c) * cm.e_del_hp_base[s][hb][b4], 1e-4, 0.45);
+                        cm.kappa_del_hp_ctx[s][hb][c] = shrink_k(dk_c, cm.kappa_del_hp_base[s][hb][b4], n_reads_c, 300.0);
+                        double im_c = cm.e_ins_hp_base[s][hb][b4];
+                        double ik_c = estimate_bb_kappa(ikv, im_c, im_c);
+                        cm.e_ins_hp_ctx[s][hb][c] = std::clamp(w_c * im_c + (1.0 - w_c) * cm.e_ins_hp_base[s][hb][b4], 1e-4, 0.45);
+                        cm.kappa_ins_hp_ctx[s][hb][c] = shrink_k(ik_c, cm.kappa_ins_hp_base[s][hb][b4], n_reads_c, 300.0);
+                        cm.has_hp_ctx[s][hb][c] = 1;
+                    }
                 }
-                for (int d = 0; d < 7; ++d) {
-                    double wv = resp_null * static_cast<double>(srl.cnt[d]);
-                    rl_counts[s][hb][d] += wv;
-                    if (srl.b4 >= 0 && srl.b4 < 4) rl_cnt_b[srl.b4][d] += wv;
-                }
-                if (srl.b4 >= 0 && srl.b4 < 4) rl_nsites_b[srl.b4]++;
             }
-            (void)w_het_rl;
-            double rsum = 0.0;
-            for (int d = 0; d < 7; ++d) rsum += rl_counts[s][hb][d] + 0.5;
-            for (int d = 0; d < 7; ++d) cm.p_rl[s][hb][d] = (rl_counts[s][hb][d] + 0.5) / rsum;
-            // Empirical-Bayes base-stratified run-length kernel shrunk toward pooled p_rl (prior weight 20 reads)
-            for (int b4 = 0; b4 < 4; ++b4) {
-                double bs = 0.0;
-                for (int d = 0; d < 7; ++d) bs += rl_cnt_b[b4][d] + 20.0 * cm.p_rl[s][hb][d];
-                for (int d = 0; d < 7; ++d) cm.p_rl_base[s][hb][b4][d] = (rl_cnt_b[b4][d] + 20.0 * cm.p_rl[s][hb][d]) / bs;
+
+
+        }
+    }
+
+    for (int s = 0; s < 2; ++s) {
+        double pd = cm.e_del_hp[s][hp_bucket(4)], pi_s = cm.e_ins_hp[s][hp_bucket(4)];
+        double pkd = 80.0, pki = 80.0;
+        for (int sb = 0; sb < ChannelModel::N_STRB; ++sb) {
+            if (str_del_kn[s][sb].size() >= 15) {
+                double md = pd, mi = pi_s;
+                double kd = estimate_bb_kappa(str_del_kn[s][sb], md, pd);
+                double ki = estimate_bb_kappa(str_ins_kn[s][sb], mi, pi_s);
+                cm.e_del_str[s][sb] = std::clamp(std::max(pd * 0.85, md), 1e-4, 0.35);
+                cm.e_ins_str[s][sb] = std::clamp(std::max(pi_s * 0.85, mi), 1e-4, 0.35);
+                cm.kappa_del_str[s][sb] = std::clamp(kd, 8.0, 5000.0);
+                cm.kappa_ins_str[s][sb] = std::clamp(ki, 8.0, 5000.0);
+            } else {
+                cm.e_del_str[s][sb] = std::clamp(std::max(pd, cm.e_del_hp[s][hp_bucket(sb == 0 ? 5 : (sb == 1 ? 8 : 10))]), 1e-4, 0.35);
+                cm.e_ins_str[s][sb] = std::clamp(std::max(pi_s, cm.e_ins_hp[s][hp_bucket(sb == 0 ? 5 : (sb == 1 ? 8 : 10))]), 1e-4, 0.35);
+                cm.kappa_del_str[s][sb] = pkd;
+                cm.kappa_ins_str[s][sb] = pki;
+            }
+            pd = cm.e_del_str[s][sb]; pi_s = cm.e_ins_str[s][sb];
+            pkd = cm.kappa_del_str[s][sb]; pki = cm.kappa_ins_str[s][sb];
+        }
+    }
+
+    // Paired-strand Dirichlet-Multinomial shifted-genotype EM for p_rl, p_rl_base, kappa_rl_hp, kappa_rl_hp_base.
+    // Jointly separates genuine 0/1 and 1/1 polymorphic homopolymers from hom-ref sites across all length buckets
+    // without hard ind_frac tail-trimming (preserves heavy asymmetric slippage on noisy long reads and prevents
+    // high-polymorphism L13+ sites from contaminating the hom-ref channel kernel).
+    {
+        auto lse2 = [](double a, double b) -> double {
+            if (a <= -1e29) return b;
+            if (b <= -1e29) return a;
+            double m = std::max(a, b);
+            return m + std::log1p(std::exp(-std::abs(a - b)));
+        };
+        auto shift_row7 = [](const std::array<double, 7>& p, int d) -> std::array<double, 7> {
+            std::array<double, 7> r{};
+            double sum = 0.0;
+            for (int oi = 0; oi < 7; ++oi) {
+                int k = (oi - 3) - d;
+                double v = 0.0;
+                if (oi == 0) {
+                    if (k < -3) v = p[0] * std::exp(-1.5 * (-3 - k));
+                    else for (int j = 0; j <= std::min(6, k + 3); ++j) v += p[j];
+                } else if (oi == 6) {
+                    if (k > 3) v = p[6] * std::exp(-1.5 * (k - 3));
+                    else for (int j = std::max(0, k + 3); j <= 6; ++j) v += p[j];
+                } else {
+                    if (k >= -3 && k <= 3) v = p[k + 3];
+                    else v = (k < 0 ? p[0] : p[6]) * std::exp(-1.5 * (std::abs(k) - 3));
+                }
+                r[oi] = std::max(1e-6, v);
+                sum += r[oi];
+            }
+            for (int oi = 0; oi < 7; ++oi) r[oi] /= std::max(1e-12, sum);
+            return r;
+        };
+        auto dm_ll7 = [](const std::array<int, 7>& c, const std::array<double, 7>& p, double k) -> double {
+            int n = 0;
+            for (int o = 0; o < 7; ++o) n += c[o];
+            if (n <= 0) return 0.0;
+            double ll = std::lgamma(k) - std::lgamma(static_cast<double>(n) + k);
+            for (int o = 0; o < 7; ++o) {
+                if (c[o] > 0) {
+                    double a = std::max(1e-6, k * p[o]);
+                    ll += std::lgamma(static_cast<double>(c[o]) + a) - std::lgamma(a);
+                }
+            }
+            return ll;
+        };
+
+        std::array<double, 2> k_em_prev = {500.0, 500.0};
+        std::array<double, 7> shift_mass = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        for (int hb = 0; hb < ChannelModel::N_HPB; ++hb) {
+            const auto& pairs = site_rl_pairs[hb];
+            std::array<double, 7> p_init0 = {0.0005, 0.0015, 0.008, 0.980, 0.008, 0.0015, 0.0005};
+            std::array<double, 7> p_init1 = p_init0;
+            if (hb > 0) {
+                p_init0 = cm.p_rl[0][hb - 1];
+                p_init1 = cm.p_rl[1][hb - 1];
+            }
+            double prior_w = (hb == 0) ? 10.0 : 12.0;
+            if (pairs.size() < 6) {
+                cm.p_rl[0][hb] = p_init0;
+                cm.p_rl[1][hb] = p_init1;
+                cm.kappa_rl_hp[0][hb] = k_em_prev[0];
+                cm.kappa_rl_hp[1][hb] = k_em_prev[1];
+                for (int s = 0; s < 2; ++s) {
+                    for (int b4 = 0; b4 < 4; ++b4) {
+                        cm.p_rl_base[s][hb][b4] = cm.p_rl[s][hb];
+                        cm.kappa_rl_hp_base[s][hb][b4] = cm.kappa_rl_hp[s][hb];
+                    }
+                }
+                continue;
+            }
+            // Initialize p0/p1 from bucket hb's own modal-0 sites (lightly regularized by p_init) and
+            // start ke0/ke1 at a broad uncollapsed dispersion (<= 25) so a clean hb-1 can never trap
+            // a noisy hb in the resp0 == 0 absorbing fixed point!
+            std::array<double, 7> emp0{}, emp1{};
+            double em_w0 = 0.0, em_w1 = 0.0;
+            for (const auto& pr : pairs) {
+                int m0_bin = 3, m1_bin = 3, mx0 = -1, mx1 = -1;
+                for (int o = 0; o < 7; ++o) {
+                    if (pr.c0[o] > mx0) { mx0 = pr.c0[o]; m0_bin = o; }
+                    if (pr.c1[o] > mx1) { mx1 = pr.c1[o]; m1_bin = o; }
+                }
+                if (m0_bin == 3 && m1_bin == 3) {
+                    for (int o = 0; o < 7; ++o) { emp0[o] += pr.c0[o]; emp1[o] += pr.c1[o]; }
+                    em_w0 += pr.n0; em_w1 += pr.n1;
+                }
+            }
+            std::array<double, 7> p0 = p_init0, p1 = p_init1;
+            if (em_w0 >= 20.0 && em_w1 >= 20.0) {
+                double s0e = 0.0, s1e = 0.0;
+                for (int o = 0; o < 7; ++o) {
+                    p0[o] = std::max(1e-5, (emp0[o] + 5.0 * p_init0[o]) / (em_w0 + 5.0));
+                    p1[o] = std::max(1e-5, (emp1[o] + 5.0 * p_init1[o]) / (em_w1 + 5.0));
+                    s0e += p0[o]; s1e += p1[o];
+                }
+                for (int o = 0; o < 7; ++o) { p0[o] /= s0e; p1[o] /= s1e; }
+            }
+            double ke0 = std::clamp(k_em_prev[0], 2.0, 25.0);
+            double ke1 = std::clamp(k_em_prev[1], 2.0, 25.0);
+            double pi0 = 0.90;
+            std::vector<double> resp0(pairs.size(), 1.0);
+            static constexpr int SH6[6] = {-3, -2, -1, 1, 2, 3};
+            static constexpr std::array<double, 7> UNIF7 = {1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7};
+            int n_it = (hb <= 1) ? 3 : 8;
+            for (int it = 0; it < n_it; ++it) {
+                std::array<std::array<double, 7>, 6> h0{}, h1{}, m0{}, m1{};
+                for (int m = 0; m < 6; ++m) {
+                    m0[m] = shift_row7(p0, SH6[m]);
+                    m1[m] = shift_row7(p1, SH6[m]);
+                    for (int o = 0; o < 7; ++o) { h0[m][o] = 0.5 * (p0[o] + m0[m][o]); h1[m][o] = 0.5 * (p1[o] + m1[m][o]); }
+                }
+                double lw0 = std::log(std::clamp(pi0, 0.25, 0.9999));
+                double pi_alt = std::max(1e-4, 1.0 - pi0);
+                static constexpr double GPRI6[6] = {0.030, 0.100, 0.370, 0.370, 0.100, 0.030};
+                double lwu = std::log(0.10 * pi_alt); // absorbs 1/2 multiallelics and |d|>=4 sites
+                std::array<double, 7> cnt0{}, cnt1{};
+                double rsum = 0.0;
+                for (size_t i = 0; i < pairs.size(); ++i) {
+                    const auto& pr = pairs[i];
+                    double l0 = lw0 + dm_ll7(pr.c0, p0, ke0) + dm_ll7(pr.c1, p1, ke1);
+                    double la = lwu + dm_ll7(pr.c0, UNIF7, 3.5) + dm_ll7(pr.c1, UNIF7, 3.5);
+                    for (int m = 0; m < 6; ++m) {
+                        double lwm = std::log(0.45 * pi_alt * GPRI6[m]);
+                        la = lse2(la, lwm + dm_ll7(pr.c0, h0[m], ke0) + dm_ll7(pr.c1, h1[m], ke1));
+                        la = lse2(la, lwm + dm_ll7(pr.c0, m0[m], ke0) + dm_ll7(pr.c1, m1[m], ke1));
+                    }
+                    double mx = std::max(l0, la);
+                    double r0 = std::exp(l0 - mx) / (std::exp(l0 - mx) + std::exp(la - mx));
+                    resp0[i] = r0;
+                    rsum += r0;
+                    for (int o = 0; o < 7; ++o) {
+                        cnt0[o] += r0 * static_cast<double>(pr.c0[o]);
+                        cnt1[o] += r0 * static_cast<double>(pr.c1[o]);
+                    }
+                }
+                double s0 = 0.0, s1 = 0.0;
+                for (int o = 0; o < 7; ++o) {
+                    s0 += cnt0[o] + prior_w * p_init0[o];
+                    s1 += cnt1[o] + prior_w * p_init1[o];
+                }
+                for (int o = 0; o < 7; ++o) {
+                    p0[o] = std::max(1e-6, (cnt0[o] + prior_w * p_init0[o]) / s0);
+                    p1[o] = std::max(1e-6, (cnt1[o] + prior_w * p_init1[o]) / s1);
+                }
+                double pi0_prior = 0.90;
+                double pi0_pw = 10.0;
+                pi0 = std::clamp((rsum + pi0_pw * pi0_prior) / (static_cast<double>(pairs.size()) + pi0_pw), 0.25, 0.9999);
+                if (it == 1 || it == 3 || it == 5) {
+                    auto est_k_em = [&](int s_i, const std::array<double, 7>& mu, double cur_k) -> double {
+                        double vm = 0.0;
+                        for (int o = 0; o < 7; ++o) vm += mu[o] * (1.0 - mu[o]);
+                        if (vm < 1e-6) return cur_k;
+                        double nm = 0.0, dn = 0.0; int ns = 0;
+                        for (size_t i = 0; i < pairs.size(); ++i) {
+                            double r = resp0[i]; if (r <= 1e-6) continue;
+                            int nr = (s_i == 0) ? pairs[i].n0 : pairs[i].n1; if (nr < 8) continue;
+                            const auto& cc = (s_i == 0) ? pairs[i].c0 : pairs[i].c1;
+                            double ss = 0.0;
+                            for (int o = 0; o < 7; ++o) { double df = static_cast<double>(cc[o]) / nr - mu[o]; ss += df * df; }
+                            nm += r * (nr * ss - vm); dn += r * (nr - 1) * vm; ++ns;
+                        }
+                        if (ns < 15 || dn <= 0.0) return cur_k;
+                        double rh = std::clamp(nm / dn, 1e-4, 0.45);
+                        return std::clamp((1.0 - rh) / rh, 2.0, 200.0);
+                    };
+                    ke0 = est_k_em(0, p0, ke0);
+                    ke1 = est_k_em(1, p1, ke1);
+                }
+                if (it == n_it - 1 && hb >= 2 && hb <= 11) {
+                    for (size_t i = 0; i < pairs.size(); ++i) {
+                        const auto& pr = pairs[i];
+                        double l0 = lw0 + dm_ll7(pr.c0, p0, ke0) + dm_ll7(pr.c1, p1, ke1);
+                        double lu = lwu + dm_ll7(pr.c0, UNIF7, 3.5) + dm_ll7(pr.c1, UNIF7, 3.5);
+                        double ls_m[6];
+                        double ltot = lse2(l0, lu);
+                        for (int m = 0; m < 6; ++m) {
+                            double lwm = std::log(0.45 * pi_alt * GPRI6[m]);
+                            double lh = lwm + dm_ll7(pr.c0, h0[m], ke0) + dm_ll7(pr.c1, h1[m], ke1);
+                            double lm = lwm + dm_ll7(pr.c0, m0[m], ke0) + dm_ll7(pr.c1, m1[m], ke1);
+                            ls_m[m] = lse2(lh, lm);
+                            ltot = lse2(ltot, ls_m[m]);
+                        }
+                        for (int m = 0; m < 6; ++m) {
+                            shift_mass[3 + SH6[m]] += std::exp(ls_m[m] - ltot);
+                        }
+                    }
+                }
+            }
+            cm.p_rl[0][hb] = p0;
+            cm.p_rl[1][hb] = p1;
+            for (int o = 0; o < 7; ++o) {
+                rl_counts[0][hb][o] = p0[o];
+                rl_counts[1][hb][o] = p1[o];
+            }
+            // Watson-Crick strand-symmetric base-stratified run-length kernel:
+            // (+ strand, base b) and (- strand, base 3-b) sequence the identical physical 5'->3' nucleotide!
+            std::array<std::array<double, 7>, 4> rl_cnt_wc{};
+            for (size_t i = 0; i < pairs.size(); ++i) {
+                int b4 = pairs[i].b4;
+                if (b4 < 0 || b4 >= 4) continue;
+                int b4_rc = 3 - b4;
+                double r0 = resp0[i];
+                for (int o = 0; o < 7; ++o) {
+                    rl_cnt_wc[b4][o]    += r0 * static_cast<double>(pairs[i].c0[o]);
+                    rl_cnt_wc[b4_rc][o] += r0 * static_cast<double>(pairs[i].c1[o]);
+                }
+            }
+            std::array<double, 7> p_pool_avg{};
+            for (int o = 0; o < 7; ++o) p_pool_avg[o] = 0.5 * (cm.p_rl[0][hb][o] + cm.p_rl[1][hb][o]);
+            for (int s = 0; s < 2; ++s) {
+                for (int b4 = 0; b4 < 4; ++b4) {
+                    int phys_b = (s == 0) ? b4 : (3 - b4);
+                    double bs = 0.0;
+                    for (int o = 0; o < 7; ++o) bs += rl_cnt_wc[phys_b][o] + 40.0 * p_pool_avg[o];
+                    for (int o = 0; o < 7; ++o) cm.p_rl_base[s][hb][b4][o] = std::max(1e-6, (rl_cnt_wc[phys_b][o] + 40.0 * p_pool_avg[o]) / bs);
+                }
+            }
+            // Exact Mosimann Dirichlet-Multinomial concentration kappa_rl_hp on resp0-weighted strands
+            auto fit_dm_k = [&](int s, int b4_filt, const std::array<double, 7>& mu, double prior_k, int min_sites) -> double {
+                double v_mu = 0.0;
+                for (int o = 0; o < 7; ++o) v_mu += mu[o] * (1.0 - mu[o]);
+                if (v_mu < 1e-6) return prior_k;
+                double num = 0.0, den = 0.0;
+                int ns = 0;
+                for (size_t i = 0; i < pairs.size(); ++i) {
+                    double r = resp0[i];
+                    if (r <= 1e-6) continue;
+                    const auto& pr = pairs[i];
+                    if (b4_filt >= 0 && pr.b4 != b4_filt) continue;
+                    int n_r = (s == 0) ? pr.n0 : pr.n1;
+                    if (n_r < 8) continue;
+                    const auto& c = (s == 0) ? pr.c0 : pr.c1;
+                    double ss = 0.0;
+                    for (int o = 0; o < 7; ++o) {
+                        double diff = static_cast<double>(c[o]) / n_r - mu[o];
+                        ss += diff * diff;
+                    }
+                    num += r * (n_r * ss - v_mu);
+                    den += r * (n_r - 1) * v_mu;
+                    ++ns;
+                }
+                if (ns < min_sites || den <= 0.0) return prior_k;
+                double rho_hat = std::clamp(num / den, 1e-4, 0.45);
+                double rho_prior = 1.0 / (std::max(2.0, prior_k) + 1.0);
+                double w_s = static_cast<double>(ns) / (static_cast<double>(ns) + 12.0);
+                double rho = w_s * rho_hat + (1.0 - w_s) * rho_prior;
+                return std::clamp((1.0 - rho) / std::max(1e-4, rho), 2.0, 5000.0);
+            };
+            for (int s = 0; s < 2; ++s) {
+                cm.kappa_rl_hp[s][hb] = fit_dm_k(s, -1, cm.p_rl[s][hb], k_em_prev[s], 10);
+                k_em_prev[s] = cm.kappa_rl_hp[s][hb];
+                for (int b4 = 0; b4 < 4; ++b4) {
+                    cm.kappa_rl_hp_base[s][hb][b4] = fit_dm_k(s, b4, cm.p_rl_base[s][hb][b4], cm.kappa_rl_hp[s][hb], 10);
+                }
             }
         }
+        // Symmetrize empirical shift-magnitude prior by |d| and shrink toward exp(-1.2*(|d|-1)) (prior weight 20 sites)
+        double g_w[3] = {1.0, std::exp(-1.2), std::exp(-2.4)};
+        double g_s = 2.0 * (g_w[0] + g_w[1] + g_w[2]);
+        double tot_m = 0.0;
+        for (int ad = 1; ad <= 3; ++ad) {
+            double emp = 0.5 * (shift_mass[3 - ad] + shift_mass[3 + ad]);
+            double val = emp + 10.0 * (g_w[ad - 1] / g_s);
+            cm.w_shift_hp[3 - ad] = val;
+            cm.w_shift_hp[3 + ad] = val;
+            tot_m += 2.0 * val;
+        }
+        cm.w_shift_hp[3] = 0.0;
+        for (int o = 0; o < 7; ++o) cm.w_shift_hp[o] /= std::max(1e-12, tot_m);
     }
 
     // Both-strand symmetric empirical positional jitter

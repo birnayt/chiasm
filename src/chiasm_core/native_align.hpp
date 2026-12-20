@@ -18,7 +18,20 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#ifdef _OPENMP
 #include <omp.h>
+#else
+#ifndef CHIASM_OMP_FALLBACK_DEFINED
+#define CHIASM_OMP_FALLBACK_DEFINED
+#include <chrono>
+static inline double omp_get_wtime() {
+    using clk = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+}
+static inline int omp_get_max_threads() { return 1; }
+static inline int omp_get_thread_num() { return 0; }
+#endif
+#endif
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -426,7 +439,7 @@ struct MinimizerIndex {
     static inline uint8_t  loc_strand(uint64_t v) { return (uint8_t)(v & 1ULL); }
     static inline uint32_t key_bucket(uint64_t key) { return (uint32_t)(splitmix64(key) >> 48); }
 
-    void build(const std::string& ref_fasta, int n_threads) {
+    void build(const std::string& ref_fasta, [[maybe_unused]] int n_threads) {
         refs.clear();
         GzFilePtr gz(gzopen(ref_fasta.c_str(), "rb"));
         if (!gz) throw std::runtime_error("Cannot open reference FASTA: " + ref_fasta);
@@ -1439,7 +1452,7 @@ inline AlignStats native_align_to_bam(
         sam_hdr_add_line(hdr.get(), "SQ", "SN", r.name.c_str(), "LN", slen.c_str(), nullptr);
     }
     sam_hdr_add_line(hdr.get(), "RG", "ID", sample_name.c_str(), "SM", sample_name.c_str(), nullptr);
-    sam_hdr_add_line(hdr.get(), "PG", "ID", "chiasm-align", "PN", "chiasm-align", "VN", "1.5.1", nullptr);
+    sam_hdr_add_line(hdr.get(), "PG", "ID", "chiasm-align", "PN", "chiasm-align", "VN", "1.6.0", nullptr);
 
     auto write_alns_to_bam = [&](const std::string& bam_dest, const std::vector<BuiltAln>& alns) {
         SamFileLocalPtr fp(sam_open(bam_dest.c_str(), "wb"));

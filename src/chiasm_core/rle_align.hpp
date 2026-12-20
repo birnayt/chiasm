@@ -79,6 +79,23 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
         int excess = std::abs(delta) - 3;
         return std::log(std::max(1e-6, cm.prl_at(s, hb, b4, delta < 0 ? 0 : 6))) - 1.5 * excess;
     };
+    // Exact right-censored survival log-probability log P(R >= r_len | H = h_len) for semi-global
+    // boundary runs where a clipped/truncated read starts or ends inside a haplotype homopolymer.
+    auto emit_rl_ge = [&](int r_len, int h_len, int b4 = -1) -> double {
+        int d_min = r_len - h_len;
+        int hb = hp_bucket(std::max(1, h_len));
+        if (d_min <= -3) return 0.0;
+        double p_tail = std::max(1e-6, cm.prl_at(s, hb, b4, 6));
+        if (d_min > 3) {
+            int excess = d_min - 3;
+            return std::log(p_tail) - 1.5 * excess;
+        }
+        double acc_p = 0.0;
+        for (int di = d_min + 3; di <= 6; ++di) {
+            acc_p += std::max(1e-6, cm.prl_at(s, hb, b4, di));
+        }
+        return std::log(std::clamp(acc_p, 1e-6, 1.0));
+    };
 
     if (band < 0) {
         int diff = std::abs(n - m);
@@ -145,11 +162,13 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
             double m_val = NEG_INF;
 
             // Standard Match/Mismatch + Run-Length Transition Kernel
+            bool is_sg_end = semi_global && (i == 1 || i == n);
             int idx_diag = col_idx(i - 1, j - 1);
             if (idx_diag >= 0) {
                 double prev_best = E_p1[idx_diag];
                 if (rd[i - 1].base == hap[j - 1].base) {
-                    m_val = prev_best + lp_match + emit_rl_fn(rl, hl, hap[j - 1].base);
+                    double ep = is_sg_end ? emit_rl_ge(rl, hl, hap[j - 1].base) : emit_rl_fn(rl, hl, hap[j - 1].base);
+                    m_val = prev_best + lp_match + ep;
                 } else {
                     int ml = std::min(rl, hl);
                     double len_pen = (rl > hl)
@@ -167,13 +186,44 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
                     m_val = log_sum_exp(m_val, sp);
                 }
             }
-            // 1-bp deletion-merge transition: (i-1, j-3) -> (i, j) e.g. A2 C1 A2 -> A4
+            // 1-bp edge substitution-split transitions: (i-2, j-1) -> (i, j) e.g. A4 -> T1 A3 or A4 -> A3 T1
+            if (i >= 2 && hl >= 2) {
+                int idx_esp = col_idx(i - 2, j - 1);
+                if (idx_esp >= 0 && E_p2[idx_esp] > NEG_INF * 0.5) {
+                    if (rd[i - 2].len == 1 && rd[i - 1].base == hap[j - 1].base && rd[i - 2].base != hap[j - 1].base) {
+                        double sp = E_p2[idx_esp] + lp_mism + emit_rl_fn(1 + rl, hl, hap[j - 1].base);
+                        m_val = log_sum_exp(m_val, sp);
+                    } else if (rl == 1 && rd[i - 2].base == hap[j - 1].base && rd[i - 1].base != hap[j - 1].base) {
+                        double sp = E_p2[idx_esp] + lp_mism + emit_rl_fn(static_cast<int>(rd[i - 2].len) + 1, hl, hap[j - 1].base);
+                        m_val = log_sum_exp(m_val, sp);
+                    }
+                }
+            }
+            // 1-bp deletion-merge & substitution-merge transitions: (i-1, j-3) -> (i, j)
+            // e.g. A2 C1 A2 -> A4 (deletion of C) or A2 C1 A2 -> A5 (substitution C->A)
             if (j >= 3 && hap[j - 2].len == 1 && hap[j - 3].base == rd[i - 1].base && hap[j - 1].base == rd[i - 1].base) {
                 int idx_mg = col_idx(i - 1, j - 3);
                 if (idx_mg >= 0 && E_p1[idx_mg] > NEG_INF * 0.5) {
-                    int comb_h = static_cast<int>(hap[j - 3].len) + hl;
-                    double mg = E_p1[idx_mg] + lp_md + emit_rl_fn(rl, comb_h, rd[i - 1].base);
-                    m_val = log_sum_exp(m_val, mg);
+                    int comb_h_del = static_cast<int>(hap[j - 3].len) + hl;
+                    double mg_del = E_p1[idx_mg] + lp_md + (is_sg_end ? emit_rl_ge(rl, comb_h_del, rd[i - 1].base) : emit_rl_fn(rl, comb_h_del, rd[i - 1].base));
+                    double mg_sub = E_p1[idx_mg] + lp_mism + (is_sg_end ? emit_rl_ge(rl, comb_h_del + 1, rd[i - 1].base) : emit_rl_fn(rl, comb_h_del + 1, rd[i - 1].base));
+                    m_val = log_sum_exp3(m_val, mg_del, mg_sub);
+                }
+            }
+            // 1-bp edge substitution-merge transitions: (i-1, j-2) -> (i, j)
+            // e.g. C1 A3 -> A4 (C->A merges right) or A3 C1 -> A4 (C->A merges left)
+            if (j >= 2 && rl >= 2) {
+                int idx_emg = col_idx(i - 1, j - 2);
+                if (idx_emg >= 0 && E_p1[idx_emg] > NEG_INF * 0.5) {
+                    if (hap[j - 2].len == 1 && hap[j - 1].base == rd[i - 1].base && hap[j - 2].base != rd[i - 1].base) {
+                        int ch = 1 + hl;
+                        double mg = E_p1[idx_emg] + lp_mism + (is_sg_end ? emit_rl_ge(rl, ch, rd[i - 1].base) : emit_rl_fn(rl, ch, rd[i - 1].base));
+                        m_val = log_sum_exp(m_val, mg);
+                    } else if (hl == 1 && hap[j - 2].base == rd[i - 1].base && hap[j - 1].base != rd[i - 1].base) {
+                        int ch = static_cast<int>(hap[j - 2].len) + 1;
+                        double mg = E_p1[idx_emg] + lp_mism + (is_sg_end ? emit_rl_ge(rl, ch, rd[i - 1].base) : emit_rl_fn(rl, ch, rd[i - 1].base));
+                        m_val = log_sum_exp(m_val, mg);
+                    }
                 }
             }
             M_cur[idx] = m_val;

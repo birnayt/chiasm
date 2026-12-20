@@ -21,7 +21,11 @@ from ._core import (
 )
 from .cuda_backend import batch_log_sfbb_null, cuda_available
 
-__version__ = "1.5.2"
+try:
+    from importlib.metadata import version as _pkg_version
+    __version__ = _pkg_version("chiasm")
+except Exception:
+    __version__ = "1.6.0"
 
 __all__ = [
     "__version__",

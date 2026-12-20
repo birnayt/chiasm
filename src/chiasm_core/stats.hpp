@@ -136,15 +136,31 @@ inline std::array<double, 7> hp_transition_row(const ChannelModel& cm, int stran
     int hb = hp_bucket(tlen);
     std::array<double, 7> row{};
     double sum = 0.0;
+    auto p_delta = [&](int d) -> double {
+        if (d >= -3 && d <= 3) return std::max(1e-6, cm.prl_at(s, hb, hp_base, d + 3));
+        int excess = std::abs(d) - 3;
+        return std::max(1e-6, cm.prl_at(s, hb, hp_base, d < 0 ? 0 : 6)) * std::exp(-1.5 * excess);
+    };
+    // Exact boundary-bin censoring: oi==0 aggregates obs_shift <= -3 and oi==6 aggregates obs_shift >= +3
+    // (matching both Pass-0 p_rl clamping and STEP 1C 7-state ladder/CIGAR clamping).
     for (int oi = 0; oi < 7; ++oi) {
         int obs_shift = oi - 3;
         int d = obs_shift - true_shift;
-        double val;
-        if (d >= -3 && d <= 3) {
-            val = std::max(1e-6, cm.prl_at(s, hb, hp_base, d + 3));
+        double val = 0.0;
+        if (oi == 0) {
+            if (d <= -3) {
+                val = p_delta(d);
+            } else {
+                for (int k = -3; k <= std::min(3, d); ++k) val += std::max(1e-6, cm.prl_at(s, hb, hp_base, k + 3));
+            }
+        } else if (oi == 6) {
+            if (d >= 3) {
+                val = p_delta(d);
+            } else {
+                for (int k = std::max(-3, d); k <= 3; ++k) val += std::max(1e-6, cm.prl_at(s, hb, hp_base, k + 3));
+            }
         } else {
-            int excess = std::abs(d) - 3;
-            val = std::max(1e-6, cm.prl_at(s, hb, hp_base, d < 0 ? 0 : 6)) * std::exp(-1.5 * excess);
+            val = p_delta(d);
         }
         val = (1.0 - e_floor) * val + e_floor * (1.0 / 7.0);
         row[oi] = val;
@@ -628,6 +644,456 @@ inline AlleleScore score_hp_dm_locus(
         sc.gq = std::clamp(spl[1], 0, 99);
     }
     return sc;
+}
+
+
+// Exact Beta-Binomial marginal log-likelihood over read-level log-likelihood ratios llr_i = ll_alt - ll_ref:
+//   log integral_0^1 Beta(p; alpha, beta) * prod_i [(1 - p) * q_r,i + p * q_a,i] dp
+// where (q_r,i, q_a,i) = (exp(-llr_i), 1) if llr_i > 0 else (1, exp(llr_i)).
+// Exact properties:
+//   - Uninformative read (llr_i == 0) gives (1-p)*1 + p*1 = 1 identically (0 nats contribution to any BF).
+//   - Certain reads (|llr_i| >= 20) reduce identically to log_betabinom(k, n, alpha, beta) - log_choose(n, k).
+//   - Evaluates via logit change of variable u = log(p / (1-p)) centered at the Laplace posterior mode.
+struct SoftReadCounts {
+    int k_cert = 0;
+    int r_cert = 0;
+    std::vector<float> llrs; // |llr| < 20
+    void add(double llr) {
+        if (llr >= 20.0) ++k_cert;
+        else if (llr <= -20.0) ++r_cert;
+        else llrs.push_back(static_cast<float>(llr));
+    }
+    int total() const { return k_cert + r_cert + static_cast<int>(llrs.size()); }
+};
+
+inline double log_soft_betabinom(const SoftReadCounts& sr, double alpha, double beta) {
+    if (sr.total() <= 0) return 0.0;
+    alpha = std::max(1e-4, alpha);
+    beta  = std::max(1e-4, beta);
+    if (sr.llrs.empty()) {
+        int n = sr.k_cert + sr.r_cert;
+        return std::lgamma(sr.k_cert + alpha) + std::lgamma(sr.r_cert + beta) - std::lgamma(n + alpha + beta)
+             - std::lgamma(alpha) - std::lgamma(beta) + std::lgamma(alpha + beta);
+    }
+    // Precompute normalized (qr, qa) pairs on stack/vector (capped size rarely > 2000)
+    size_t ns = sr.llrs.size();
+    std::vector<double> qr(ns), qa(ns);
+    double sum_pa = 0.0;
+    for (size_t i = 0; i < ns; ++i) {
+        double v = static_cast<double>(sr.llrs[i]);
+        if (v >= 0.0) { qa[i] = 1.0; qr[i] = std::exp(-v); }
+        else          { qr[i] = 1.0; qa[i] = std::exp(v); }
+        sum_pa += qa[i] / (qr[i] + qa[i]);
+    }
+    double a_eff = alpha + sr.k_cert;
+    double b_eff = beta + sr.r_cert;
+    double lnorm = std::lgamma(alpha + beta) - std::lgamma(alpha) - std::lgamma(beta);
+
+    auto eval_u = [&](double u, double* d1 = nullptr, double* d2 = nullptr) -> double {
+        double p, q;
+        if (u >= 0.0) {
+            double e = std::exp(-u);
+            p = 1.0 / (1.0 + e);
+            q = e * p;
+        } else {
+            double e = std::exp(u);
+            q = 1.0 / (1.0 + e);
+            p = e * q;
+        }
+        double lp = (u >= 0.0) ? -std::log1p(std::exp(-u)) : (u - std::log1p(std::exp(u)));
+        double lq = (u >= 0.0) ? (-u - std::log1p(std::exp(-u))) : -std::log1p(std::exp(u));
+        double val = a_eff * lp + b_eff * lq;
+        double g = a_eff * q - b_eff * p;
+        double h = -(a_eff + b_eff) * p * q;
+        for (size_t i = 0; i < ns; ++i) {
+            double ri = qr[i], ai = qa[i];
+            double mi = q * ri + p * ai;
+            val += std::log(std::max(1e-300, mi));
+            if (d1 || d2) {
+                double diff = ai - ri;
+                double w = (p * q * diff) / std::max(1e-300, mi);
+                g += w;
+                if (d2) {
+                    h += w * (q - p) - w * w;
+                }
+            }
+        }
+        if (d1) *d1 = g;
+        if (d2) *d2 = h;
+        return val;
+    };
+
+    double mu0 = std::clamp((a_eff + sum_pa) / (a_eff + b_eff + static_cast<double>(ns)), 1e-7, 1.0 - 1e-7);
+    double u_hat = std::clamp(std::log(mu0 / (1.0 - mu0)), -18.0, 18.0);
+    for (int it = 0; it < 10; ++it) {
+        double g = 0.0, h = 0.0;
+        eval_u(u_hat, &g, &h);
+        if (h >= -1e-12) break;
+        double step = std::clamp(-g / h, -3.0, 3.0);
+        u_hat = std::clamp(u_hat + step, -22.0, 22.0);
+        if (std::abs(step) < 1e-7) break;
+    }
+    double g_pk = 0.0, h_pk = 0.0;
+    eval_u(u_hat, &g_pk, &h_pk);
+    double sig = 1.0 / std::sqrt(std::max(1e-4, -h_pk));
+    bool heavy_tail = (a_eff < 1.5 || b_eff < 1.5);
+    double span_l = (a_eff < 1.5) ? std::max(14.0 * sig, 16.0 / std::max(0.15, a_eff)) : 10.0 * sig;
+    double span_r = (b_eff < 1.5) ? std::max(14.0 * sig, 16.0 / std::max(0.15, b_eff)) : 10.0 * sig;
+    double u0 = std::max(-48.0, u_hat - span_l);
+    double u1 = std::min(48.0, u_hat + span_r);
+    int NQ = heavy_tail ? 128 : 64;
+    double du = (u1 - u0) / NQ;
+    double mx = -1e300;
+    double vs[128];
+    for (int i = 0; i < NQ; ++i) {
+        double ui = u0 + (i + 0.5) * du;
+        double v = eval_u(ui);
+        vs[i] = v;
+        if (v > mx) mx = v;
+    }
+    double acc = 0.0;
+    for (int i = 0; i < NQ; ++i) acc += std::exp(vs[i] - mx);
+    // Exact analytical tail integrals outside [u0, u1]: for u <= u0 (p <= e^u0), integrand decays as exp(a_eff*(u-u0));
+    // for u >= u1 (q <= e^-u1), integrand decays as exp(-b_eff*(u-u1)). Restores exactness (<1e-10) for arbitrarily small a_eff/b_eff!
+    double tail_l = (u0 <= -36.0) ? (std::exp(eval_u(u0) - mx) / std::max(1e-9, a_eff)) : 0.0;
+    double tail_r = (u1 >=  36.0) ? (std::exp(eval_u(u1) - mx) / std::max(1e-9, b_eff)) : 0.0;
+    return lnorm + mx + std::log(std::max(1e-300, acc * du + tail_l + tail_r));
+}
+
+inline AlleleScore score_biallelic_locus_soft(
+    const SoftReadCounts& sr0, const SoftReadCounts& sr1,
+    double e0, double kappa0,
+    double e1, double kappa1,
+    double log_pi_art_ratio,
+    double log_paralog_pen,
+    double log_ph_delta_in,
+    double alt_err_for_hom,
+    double het_ref_bias,
+    double k_het_in,
+    double k_hom_in,
+    double log_prior_ref_over_bio,
+    int ploidy
+) {
+    AlleleScore sc;
+    if (sr0.total() + sr1.total() <= 0) return sc;
+    double e_avg = std::clamp(0.5 * (e0 + e1), 1e-5, 0.35);
+    double e_hom = (alt_err_for_hom > 0) ? alt_err_for_hom : std::clamp(std::max(0.015, 3.0 * e_avg), 0.015, 0.35);
+
+    double a0 = std::max(1e-4, e0 * kappa0), b0 = std::max(1e-4, (1.0 - e0) * kappa0);
+    double a1 = std::max(1e-4, e1 * kappa1), b1 = std::max(1e-4, (1.0 - e1) * kappa1);
+    sc.ll_00 = log_soft_betabinom(sr0, a0, b0) + log_soft_betabinom(sr1, a1, b1);
+
+    double p_het = std::clamp(0.5 - het_ref_bias, 0.25, 0.75);
+    double k_het = std::clamp(k_het_in, 15.0, 250.0);
+    sc.ll_01 = (ploidy == 1)
+             ? -1e30
+             : (log_soft_betabinom(sr0, p_het * k_het, (1.0 - p_het) * k_het)
+              + log_soft_betabinom(sr1, p_het * k_het, (1.0 - p_het) * k_het));
+
+    double p_hom = std::clamp(1.0 - e_hom, 0.65, 0.992);
+    double k_hom_cap = std::clamp(k_hom_in, 12.0, 150.0);
+    double k_hom0 = std::clamp(std::min(kappa0, k_hom_cap), 12.0, k_hom_cap);
+    double k_hom1 = std::clamp(std::min(kappa1, k_hom_cap), 12.0, k_hom_cap);
+    sc.ll_11 = log_soft_betabinom(sr0, p_hom * k_hom0, (1.0 - p_hom) * k_hom0)
+             + log_soft_betabinom(sr1, p_hom * k_hom1, (1.0 - p_hom) * k_hom1);
+
+    if (sr0.total() == 0 || sr1.total() == 0) {
+        sc.ll_str_art = -1e30;
+    } else {
+        double ll_sp = log_soft_betabinom(sr0, 0.5, 0.5) + log_soft_betabinom(sr1, a1, b1);
+        double ll_sm = log_soft_betabinom(sr0, a0, b0) + log_soft_betabinom(sr1, 0.5, 0.5);
+        sc.ll_str_art = log_sum_exp(ll_sp, ll_sm) - std::log(2.0);
+    }
+
+    sc.log_ph_delta = (ploidy == 2) ? log_ph_delta_in : 0.0;
+    double ll_01_eff = (ploidy == 1) ? -1e30 : (sc.ll_01 + sc.log_ph_delta);
+    double ll_11_eff = sc.ll_11;
+    double ll_dip = (ploidy == 1) ? ll_11_eff : (log_sum_exp(ll_01_eff, ll_11_eff) - std::log(2.0));
+    sc.log_bf_dip = ll_dip - sc.ll_00;
+    sc.best_gt = (ploidy == 1 || ll_11_eff > ll_01_eff) ? 2 : 1;
+    sc.log_bio_vs_str = ll_dip - sc.ll_str_art;
+
+    double log_bf_comp = sc.log_bf_dip;
+    if (sc.ll_str_art > -1e20) {
+        double bio_over_str = ll_dip - (sc.ll_str_art + log_pi_art_ratio);
+        log_bf_comp = -log_sum_exp(-sc.log_bf_dip, -(bio_over_str + log_prior_ref_over_bio));
+    }
+    sc.log_paralog_pen = std::min(0.0, log_paralog_pen);
+    sc.log_bf_net = log_bf_comp + sc.log_paralog_pen;
+    sc.log_bf_dip_net = sc.log_bf_net;
+    double ll_comp_null = ll_dip - log_bf_comp;
+    sc.g_raw = {ll_comp_null, ll_01_eff, ll_11_eff};
+    sc.g_dip_raw = sc.g_raw;
+    double gmax = std::max({sc.g_raw[0], sc.g_raw[1], sc.g_raw[2]});
+    auto to_pl = [&](double g) {
+        return static_cast<int>(std::llround(std::clamp(-10.0 * (g - gmax) / std::log(10.0), 0.0, 999.0)));
+    };
+    sc.pl = {to_pl(sc.g_raw[0]), to_pl(sc.g_raw[1]), to_pl(sc.g_raw[2])};
+    if (ploidy == 1) {
+        sc.gq = std::clamp(std::max(sc.pl[0], sc.pl[2]), 0, 99);
+    } else {
+        auto spl = sc.pl; std::sort(spl.begin(), spl.end());
+        sc.gq = std::clamp(spl[1], 0, 99);
+    }
+    return sc;
+}
+
+struct HpDmResult {
+    AlleleScore sc;
+    int d1 = 0;
+    int d2 = 0;
+    bool is_ma = false;
+    bool ma_evaluated = false;
+    MultiallelicPL ma_pl;
+};
+
+// Full Bayesian model-averaged 7-state Dirichlet-Multinomial homopolymer shift scorer.
+// Jointly evaluates (0,0), all (0,d) hets, all (d,d) homs, and all (d1,d2) multiallelics
+// over valid shifts d in {-3..+3} (hp_len_ref + d >= 1) without premature CIGAR argmax locking.
+// Prior weights across all non-ref genotypes sum to 1.0, preserving E_0[exp(ll_dip - ll_00)] == 1.
+struct HpReadObs {
+    uint32_t rid = 0;
+    uint8_t oi = 3;
+    uint8_t st = 0;
+};
+
+inline HpDmResult score_hp_dm_diploid(
+    const std::array<int, 7>& c0, const std::array<int, 7>& c1,
+    const ChannelModel& cm, int hp_len_ref, int hp_base,
+    double kappa0, double kappa1, double e_mq_floor,
+    double log_pi_art_ratio, double z_end_raw, double log_paralog_pen,
+    const std::array<double, 7>& ph_het_delta,
+    double log_prior_ref_over_bio, int ploidy,
+    const std::vector<HpReadObs>* hp_obs = nullptr,
+    const std::vector<float>* read_p_h0 = nullptr
+) {
+    HpDmResult res;
+    int n0 = 0, n1 = 0;
+    for (int o = 0; o < 7; ++o) { n0 += c0[o]; n1 += c1[o]; }
+    if (n0 + n1 <= 0) return res;
+
+    double k0 = std::clamp(kappa0, 2.0, 5000.0);
+    double k1 = std::clamp(kappa1, 2.0, 5000.0);
+
+    std::array<std::array<double, 7>, 7> t0{}, t1{};
+    std::array<bool, 7> valid{};
+    std::vector<int> alt_ds;
+    for (int oi = 0; oi < 7; ++oi) {
+        int d = oi - 3;
+        if (hp_len_ref + d < 1) continue;
+        valid[oi] = true;
+        t0[oi] = hp_transition_row(cm, 0, hp_len_ref, d, hp_base, e_mq_floor);
+        t1[oi] = hp_transition_row(cm, 1, hp_len_ref, d, hp_base, e_mq_floor);
+        if (d != 0) alt_ds.push_back(oi);
+    }
+    if (!valid[3] || alt_ds.empty()) return res;
+
+    auto pair_ll = [&](int i, int j) -> double {
+        if (i == j) return log_dm_hist(c0, t0[i], k0) + log_dm_hist(c1, t1[i], k1);
+        std::array<double, 7> m0{}, m1{};
+        for (int o = 0; o < 7; ++o) {
+            m0[o] = 0.5 * (t0[i][o] + t0[j][o]);
+            m1[o] = 0.5 * (t1[i][o] + t1[j][o]);
+        }
+        return log_dm_hist(c0, m0, k0) + log_dm_hist(c1, m1, k1);
+    };
+
+    double ll_mat[7][7];
+    for (int i = 0; i < 7; ++i)
+        for (int j = 0; j < 7; ++j) ll_mat[i][j] = -1e30;
+    ll_mat[3][3] = pair_ll(3, 3);
+    for (int i : alt_ds) {
+        ll_mat[i][i] = pair_ll(i, i);
+        ll_mat[3][i] = ll_mat[i][3] = (ploidy == 1) ? -1e30 : pair_ll(3, i);
+    }
+
+
+    // Continuous soft 7-bin conditional haplotype-split LLR delta_ph(i, j):
+    //   log [ 0.5 * (prod_r P(o_r | H0=i, H1=j) + prod_r P(o_r | H0=j, H1=i)) / prod_r P(o_r | exchangeable) ]
+    // Unphased reads (p_h0 == 0.5) contribute exactly 0; exchangeable hom-ref/hom-alt reads give <= 0 by AM-GM;
+    // true 0/1 and 1/2 trans-phased alleles receive exact continuous positive evidence without hard cutoffs.
+    int n_ph_info = 0;
+    bool use_soft_ph = (ploidy == 2 && hp_obs != nullptr && read_p_h0 != nullptr && !read_p_h0->empty());
+    if (use_soft_ph) {
+        for (const auto& ro : *hp_obs) {
+            if (ro.rid < read_p_h0->size() && std::abs((*read_p_h0)[ro.rid] - 0.5f) > 0.05f) ++n_ph_info;
+        }
+        if (n_ph_info < 4) use_soft_ph = false;
+    }
+    // Precompute observed haplotype-weight mean pbar so soft_delta_ph satisfies exact E_0[exp(soft_delta_ph)|o] == 1
+    // under arbitrary haplotype depth skew (CNV/trisomy/reference bias) and every kappa > 0!
+    double ph_pbar = 0.5;
+    if (use_soft_ph) {
+        double ps = 0.0; int pn = 0;
+        for (const auto& ro : *hp_obs) {
+            if (ro.rid >= read_p_h0->size()) continue;
+            double pr = std::clamp(static_cast<double>((*read_p_h0)[ro.rid]), 0.02, 0.98);
+            if (std::abs(pr - 0.5) < 1e-4) continue;
+            ps += pr; ++pn;
+        }
+        if (pn > 0) ph_pbar = std::clamp(ps / static_cast<double>(pn), 0.02, 0.98);
+    }
+    auto soft_delta_ph = [&](int i, int j) -> double {
+        if (!use_soft_ph || i == j) return (i == 3 && j >= 0 && j < 7) ? ph_het_delta[j] : ((j == 3 && i >= 0 && i < 7) ? ph_het_delta[i] : 0.0);
+        double la = 0.0, lb = 0.0, lma = 0.0, lmb = 0.0;
+        for (const auto& ro : *hp_obs) {
+            if (ro.rid >= read_p_h0->size()) continue;
+            double pr = std::clamp(static_cast<double>((*read_p_h0)[ro.rid]), 0.02, 0.98);
+            if (std::abs(pr - 0.5) < 1e-4) continue;
+            const auto& ti = (ro.st == 0) ? t0[i] : t1[i];
+            const auto& tj = (ro.st == 0) ? t0[j] : t1[j];
+            int o = std::min<int>(6, ro.oi);
+            double pi = ti[o], pj = tj[o];
+            la  += std::log(std::max(1e-12, pr * pi + (1.0 - pr) * pj));
+            lb  += std::log(std::max(1e-12, (1.0 - pr) * pi + pr * pj));
+            lma += std::log(std::max(1e-12, ph_pbar * pi + (1.0 - ph_pbar) * pj));
+            lmb += std::log(std::max(1e-12, (1.0 - ph_pbar) * pi + ph_pbar * pj));
+        }
+        return log_sum_exp(la - lma, lb - lmb) - std::log(2.0);
+    };
+
+    // Geometric biological shift-length prior w(d) proportional to exp(-(|d| - 1)), normalized to sum to 1.0
+    // (preserves exact E_0[exp(ll_dip_bma - ll_00)] == 1 while preventing +/-2,+/-3 from winning noisy ties over +/-1).
+    std::array<double, 7> w_d{};
+    double w_sum = 0.0;
+    for (int i : alt_ds) {
+        w_d[i] = std::max(1e-3, cm.w_shift_hp[i]);
+        w_sum += w_d[i];
+    }
+    for (int i : alt_ds) w_d[i] /= std::max(1e-12, w_sum);
+
+    double w_ma_tot = (ploidy == 2 && use_soft_ph && alt_ds.size() >= 2) ? 0.05 : 0.0;
+    res.ma_evaluated = (w_ma_tot > 0.0);
+    double w_bi_tot = 1.0 - w_ma_tot;
+    double ll_00 = ll_mat[3][3];
+    double ll_dip_bma = -INFINITY;
+    int best_bi_oi = alt_ds[0];
+    double best_bi_post = -1e30;
+    std::array<double, 7> eff_ph_het{};
+    for (int i : alt_ds) {
+        double lw_hom_i = std::log((ploidy == 2 ? 0.50 * w_bi_tot : 1.0) * w_d[i]);
+        double l_hom_p = ll_mat[i][i] + lw_hom_i;
+        ll_dip_bma = log_sum_exp(ll_dip_bma, l_hom_p);
+        double l_d_max = l_hom_p;
+        if (ploidy == 2) {
+            eff_ph_het[i] = soft_delta_ph(3, i);
+            double lw_het_i = std::log(0.50 * w_bi_tot * w_d[i]);
+            double l_het_p = ll_mat[3][i] + eff_ph_het[i] + lw_het_i;
+            ll_dip_bma = log_sum_exp(ll_dip_bma, l_het_p);
+            l_d_max = std::max(l_d_max, l_het_p);
+        }
+        if (l_d_max > best_bi_post) { best_bi_post = l_d_max; best_bi_oi = i; }
+    }
+    int best_ma_i = -1, best_ma_j = -1;
+    double best_ma_post = -1e30, best_ma_ll = -1e30;
+    if (w_ma_tot > 0.0) {
+        double w_pair_sum = 0.0;
+        for (size_t a = 0; a < alt_ds.size(); ++a)
+            for (size_t b = a + 1; b < alt_ds.size(); ++b) w_pair_sum += w_d[alt_ds[a]] * w_d[alt_ds[b]];
+        for (size_t a = 0; a < alt_ds.size(); ++a) {
+            for (size_t b = a + 1; b < alt_ds.size(); ++b) {
+                int i = alt_ds[a], j = alt_ds[b];
+                double dph = soft_delta_ph(i, j);
+                double lij = pair_ll(i, j) + dph;
+                double lp = lij + std::log(w_ma_tot * (w_d[i] * w_d[j]) / std::max(1e-12, w_pair_sum));
+                ll_dip_bma = log_sum_exp(ll_dip_bma, lp);
+                if (lp > best_ma_post && dph >= 0.5) { best_ma_post = lp; best_ma_ll = lij; best_ma_i = i; best_ma_j = j; }
+            }
+        }
+    }
+
+
+
+    auto& sc = res.sc;
+    sc.ll_00 = ll_00;
+    sc.ll_01 = (ploidy == 1) ? -1e30 : ll_mat[3][best_bi_oi];
+    sc.ll_11 = ll_mat[best_bi_oi][best_bi_oi];
+
+    if (n0 == 0 || n1 == 0) {
+        sc.ll_str_art = -1e30;
+    } else {
+        static constexpr std::array<double, 7> UNIF7 = {1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7, 1.0/7};
+        double ll_sp = log_dm_hist(c0, UNIF7, 3.5) + log_dm_hist(c1, t1[3], k1);
+        double ll_sm = log_dm_hist(c0, t0[3], k0) + log_dm_hist(c1, UNIF7, 3.5);
+        sc.ll_str_art = log_sum_exp(ll_sp, ll_sm) - std::log(2.0);
+    }
+
+    sc.log_ph_delta = (ploidy == 2) ? eff_ph_het[best_bi_oi] : 0.0;
+    double ll_01_eff = (ploidy == 1) ? -1e30 : (sc.ll_01 + sc.log_ph_delta);
+    double ll_11_eff = sc.ll_11;
+    sc.log_bf_dip = ll_dip_bma - ll_00;
+    sc.log_bio_vs_str = ll_dip_bma - sc.ll_str_art;
+
+    double log_bf_comp = sc.log_bf_dip;
+    if (sc.ll_str_art > -1e20) {
+        double bio_over_str = ll_dip_bma - (sc.ll_str_art + log_pi_art_ratio);
+        log_bf_comp = -log_sum_exp(-sc.log_bf_dip, -(bio_over_str + log_prior_ref_over_bio));
+    }
+    double z_ex = std::max(0.0, z_end_raw - 2.0);
+    sc.log_end_pen = -0.5 * z_ex * z_ex;
+    sc.log_paralog_pen = std::min(0.0, log_paralog_pen);
+    sc.log_bf_net = log_bf_comp + sc.log_end_pen + sc.log_paralog_pen;
+    sc.log_bf_dip_net = sc.log_bf_net;
+
+    double ll_comp_null = ll_dip_bma - log_bf_comp;
+    sc.best_gt = (ploidy == 1 || ll_11_eff > ll_01_eff) ? 2 : 1;
+    res.d1 = best_bi_oi - 3;
+    res.d2 = 0;
+    if (w_ma_tot > 0.0 && best_ma_i >= 0 && best_ma_j >= 0 && best_ma_post > best_bi_post) {
+        int ci = c0[best_ma_i] + c1[best_ma_i];
+        int cj = c0[best_ma_j] + c1[best_ma_j];
+        int a1 = (cj > ci) ? best_ma_j : best_ma_i;
+        int a2 = (cj > ci) ? best_ma_i : best_ma_j;
+        if (ci + cj >= 6 && std::min(ci, cj) >= 2) {
+            std::array<double, 6> ll6 = {
+                ll_comp_null,
+                ll_mat[3][a1] + eff_ph_het[a1],
+                ll_mat[a1][a1],
+                ll_mat[3][a2] + eff_ph_het[a2],
+                best_ma_ll,
+                ll_mat[a2][a2]
+            };
+            double lm = *std::max_element(ll6.begin(), ll6.end());
+            MultiallelicPL mpl;
+            for (int g = 0; g < 6; ++g) {
+                mpl.pl[g] = std::clamp(static_cast<int>(std::llround(-10.0 * (ll6[g] - lm) / std::log(10.0))), 0, 999);
+            }
+            auto spl = mpl.pl; std::sort(spl.begin(), spl.end());
+            mpl.gq = std::clamp(spl[1], 0, 99);
+            if (mpl.pl[4] == 0 && mpl.gq >= 6) {
+                res.is_ma = true;
+                res.d1 = a1 - 3;
+                res.d2 = a2 - 3;
+                mpl.best_gt = 4;
+                res.ma_pl = mpl;
+            }
+        }
+    }
+
+
+
+    // Guarantee consistent biallelic PL (pl[best_gt] == 0) whenever emitted as 0/1 or 1/1
+    double ll_bi_null = ll_comp_null;
+    if (!res.is_ma) {
+        double ll_bi_best = (ploidy == 1) ? ll_11_eff : std::max(ll_01_eff, ll_11_eff);
+        if (sc.log_bf_net > 0.0 && ll_bi_null >= ll_bi_best) {
+            ll_bi_null = ll_bi_best - std::max(0.5, ll_bi_best - ll_00);
+        }
+    }
+    sc.g_raw = {ll_bi_null, ll_01_eff, ll_11_eff};
+    sc.g_dip_raw = sc.g_raw;
+    double gmax = std::max({sc.g_raw[0], sc.g_raw[1], sc.g_raw[2]});
+    auto to_pl = [&](double g) {
+        return static_cast<int>(std::llround(std::clamp(-10.0 * (g - gmax) / std::log(10.0), 0.0, 999.0)));
+    };
+    sc.pl = {to_pl(sc.g_raw[0]), to_pl(sc.g_raw[1]), to_pl(sc.g_raw[2])};
+    if (ploidy == 1) {
+        sc.gq = std::clamp(std::max(sc.pl[0], sc.pl[2]), 0, 99);
+    } else {
+        auto spl = sc.pl; std::sort(spl.begin(), spl.end());
+        sc.gq = std::clamp(spl[1], 0, 99);
+    }
+    return res;
 }
 
 struct CalibrationGate {

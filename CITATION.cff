@@ -1,10 +1,12 @@
 cff-version: 1.2.0
 message: "If you use CHIASM in your research, please cite this software."
-title: "CHIASM: Unified Zero-Tuning Variant and Structural Variant Calling"
-version: "1.5.2"
-date-released: "2026-12-17"
-license: "MIT"
+title: "CHIASM: Zero-Tuning Unified Germline, Structural, Mosaic, and Mendelian Trio Variant Calling"
+type: software
 authors:
   - family-names: "Tarashansky"
     given-names: "Alexander"
     affiliation: "OpenEvidence"
+version: "1.6.0"
+date-released: "2026-12-20"
+license: MIT
+repository-code: "https://github.com/openevidence/chiasm"

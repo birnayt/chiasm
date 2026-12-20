@@ -16,7 +16,20 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#ifdef _OPENMP
 #include <omp.h>
+#else
+#ifndef CHIASM_OMP_FALLBACK_DEFINED
+#define CHIASM_OMP_FALLBACK_DEFINED
+#include <chrono>
+static inline double omp_get_wtime() {
+    using clk = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+}
+static inline int omp_get_max_threads() { return 1; }
+static inline int omp_get_thread_num() { return 0; }
+#endif
+#endif
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -497,7 +510,7 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
     const ChannelModel& cm,
     const std::vector<RawVariant>& cands,
     const std::vector<std::string>& ref_seqs,
-    int threads
+    [[maybe_unused]] int threads
 ) {
     const size_t Nc = cands.size();
     std::vector<SampleGL> out(Nc);
@@ -1610,7 +1623,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
     std::ostringstream hdr_ss;
     hdr_ss << "##fileformat=VCFv4.3\n";
-    hdr_ss << "##source=CHIASM-TrioJoint-v1.5.1\n";
+    hdr_ss << "##source=CHIASM-TrioJoint-v1.6.0\n";
     for (size_t t = 0; t < ref_names.size(); ++t) {
         hdr_ss << "##contig=<ID=" << ref_names[t] << ",length=" << ref_seqs[t].size() << ">\n";
     }

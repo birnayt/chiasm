@@ -844,6 +844,10 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             }
         }
 
+        // Canonical contig order makes Pass-0 window allocation invariant to FASTA/BAM header order.
+        std::sort(covered_ctgs.begin(), covered_ctgs.end(),
+                  [](const CtgInfo& a, const CtgInfo& b) { return a.name < b.name; });
+
         // Interior stratified window allocation across covered contigs (full 16 windows on single-contig BAMs too)
         size_t n_cov = covered_ctgs.size();
         for (size_t k = 0; k < 16 && n_cov > 0; ++k) {
@@ -869,8 +873,13 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             if (n_good >= 4) wins.push_back({ci.name, ci.tid, s, s + wlen});
         }
         if (wins.size() < 4) {
-            // Sparse/regional/targeted BAM: scan actual primary mapped reads to place calibration windows where data lives!
-            for (int t = 0; t < hdr->n_targets && wins.size() < 8; ++t) {
+            // Sparse/regional/targeted BAM: scan actual primary mapped reads in canonical contig-name order.
+            std::vector<int> target_order(static_cast<size_t>(hdr->n_targets));
+            std::iota(target_order.begin(), target_order.end(), 0);
+            std::sort(target_order.begin(), target_order.end(),
+                      [&](int a, int b) { return std::strcmp(hdr->target_name[a], hdr->target_name[b]) < 0; });
+            for (int t : target_order) {
+                if (wins.size() >= 8) break;
                 std::string cname = hdr->target_name[t];
                 if (!faidx_has_seq(fai.get(), cname.c_str())) continue;
                 int64_t ref_len = faidx_seq_len(fai.get(), cname.c_str());

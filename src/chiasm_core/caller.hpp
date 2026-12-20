@@ -1,4 +1,5 @@
 #pragma once
+#include "chiasm_version.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -84,6 +85,45 @@ struct VcfRecord {
     uint8_t indel_stratum = 0;
 };
 
+// Exact molecule-conserving symmetric split of two continuous strand weights (w0, w1):
+// Always satisfies s0_out + s1_out == llround(w0 + w1) and is invariant under (w0 <-> w1) swap!
+static inline void conserve_weighted_split(double w0, double w1, int& s0_out, int& s1_out, bool tie_to_s1 = false) {
+    int tot = static_cast<int>(std::llround(w0 + w1));
+    if (tot <= 0) { s0_out = 0; s1_out = 0; return; }
+    int a0 = std::max(0, static_cast<int>(std::floor(w0)));
+    int a1 = std::max(0, static_cast<int>(std::floor(w1)));
+    int rem = tot - (a0 + a1);
+    if (rem >= 2) { a0 += rem / 2; a1 += rem - (rem / 2); }
+    else if (rem == 1) {
+        double f0 = w0 - static_cast<double>(a0);
+        double f1 = w1 - static_cast<double>(a1);
+        if (f0 > f1 + 1e-9) a0++;
+        else if (f1 > f0 + 1e-9) a1++;
+        else if (a0 < a1) a0++;
+        else if (a1 < a0) a1++;
+        else if (tie_to_s1) a1++;
+        else a0++;
+    } else if (rem < 0) {
+        // Guard against floating-point overshoot
+        while (a0 + a1 > tot) { if (a0 >= a1 && a0 > 0) --a0; else if (a1 > 0) --a1; else break; }
+    }
+    s0_out = a0; s1_out = a1;
+}
+
+// Exact molecule-conserving symmetric split of u0 untied strand-0, u1 untied strand-1, and t tied FR molecules:
+// Always satisfies s0_out + s1_out == u0 + u1 + t (ZERO phantom +1 molecules!).
+static inline void conserve_pair_split(int u0, int u1, int t_tied, int& s0_out, int& s1_out, bool tie_to_s1 = false) {
+    int half = t_tied / 2;
+    s0_out = u0 + half;
+    s1_out = u1 + half;
+    if ((t_tied & 1) != 0) {
+        if (u0 < u1) s0_out++;
+        else if (u1 < u0) s1_out++;
+        else if (tie_to_s1) s1_out++;
+        else s0_out++;
+    }
+}
+
 struct SitePileup {
     uint32_t cnt_s0[4] = {0, 0, 0, 0};
     uint32_t cnt_s1[4] = {0, 0, 0, 0};
@@ -112,10 +152,10 @@ struct IndelObs {
     uint32_t read_id;
     uint8_t strand;
     uint8_t mapq;
+    uint8_t bq_loc;
     int d_raw;
     float nm_rate;
     bool in_span;
-    uint8_t is_read2;
 };
 
 struct ClipObs {
@@ -245,13 +285,10 @@ inline ChunkResult process_chunk(
     struct ReadMeta {
         int64_t pos = -1, end = -1;
         int64_t pos2 = -1, end2 = -1;
-        int64_t r1_aln_pos = -1, r1_phys_beg = -1, r1_phys_end = -1;
-        int64_t r2_aln_pos = -1, r2_aln_end = -1;
         uint8_t strand = 0, strand2 = 0;
-        uint8_t mapq = 0, mapq2 = 0, r1_mapq = 0;
+        uint8_t mapq = 0, mapq2 = 0;
         float nm_rate = 0.0f;
         bool is_spliced = false;
-        bool has_r1 = false;
     };
     std::vector<ReadMeta> reads_meta;
     std::unordered_map<std::string, uint32_t> qname_to_id;
@@ -264,6 +301,142 @@ inline ChunkResult process_chunk(
     };
     std::vector<ReadMismatch> all_mismatches;
     all_mismatches.reserve(W);
+
+    // Per-molecule overlapping-mate pileup buffer for STEP 1A (only ~5% of PE pairs overlap; erased immediately on mate 2!)
+    // Guarantees evidence-based dedup (MAPQ -> local BQ -> tied 0.5/0.5; disagreeing aligned bases omitted) with ZERO R1/R2 bias!
+    struct OvBase { uint32_t wi; uint8_t qb; uint8_t bq; uint8_t in_span; uint16_t d_raw; };
+    struct PendingMate {
+        uint8_t strand;
+        uint8_t mapq;
+        int64_t aln_pos;
+        int64_t aln_end;
+        std::vector<OvBase> bases;
+        std::vector<IndelObs> indels;
+    };
+    std::unordered_map<uint32_t, PendingMate> pending_ov_mates;
+    // cnt_s0/cnt_s1 store half-molecule units (2 per untied molecule, 1+1 per tied opposite-strand FR molecule)
+    // so total molecule count (cnt_s0 + cnt_s1) / 2 is EXACT with zero extra bytes in SitePileup!
+    double e_mq_lut[256];
+    for (int mq_i = 0; mq_i < 256; ++mq_i) e_mq_lut[mq_i] = std::pow(10.0, -0.1 * static_cast<double>(mq_i));
+    auto emit_pile_base = [&](uint32_t rid_e, size_t wi, int qb, int bq, int st_e, uint8_t mq_e,
+                              uint32_t d_raw_e, bool in_span_e, bool is_half, bool record_mm_and_dp) {
+        auto& sp = pile[wi];
+        double scale = is_half ? 0.5 : 1.0;
+        uint32_t h_inc = is_half ? 1u : 2u;
+        if (record_mm_and_dp) {
+            if (sp.tot_dp < 2000000000u) { sp.tot_dp++; total_dp[wi]++; }
+        }
+        double e_bq_raw = cm.sub_alt_err(st_e, bq);
+        double e_mq = e_mq_lut[mq_e];
+        if (in_span_e) {
+            double w_mq = scale * (1.0 - e_mq);
+            if (st_e == 0) { if (sp.span_s0 < 2000000000u) sp.span_s0 += h_inc; sp.wspan_s0 += w_mq; }
+            else           { if (sp.span_s1 < 2000000000u) sp.span_s1 += h_inc; sp.wspan_s1 += w_mq; }
+        }
+        double e_site = std::clamp(e_bq_raw + (1.0 - e_bq_raw) * (e_mq / 3.0), 1e-5, 0.25);
+        double e_tot_base = std::clamp(3.0 * e_bq_raw, 0.0, 0.75);
+        float w_obs = static_cast<float>(scale * std::max(0.0, 1.0 - (4.0 / 3.0) * e_tot_base) * (1.0 - e_mq));
+        float e_w = static_cast<float>(scale * e_site);
+        if (st_e == 0) {
+            if (sp.cnt_s0[qb] < 2000000000u) sp.cnt_s0[qb] += h_inc;
+            sp.wcnt_s0[qb] += w_obs;
+            sp.sum_e_s0[qb] += e_w;
+        } else {
+            if (sp.cnt_s1[qb] < 2000000000u) sp.cnt_s1[qb] += h_inc;
+            sp.wcnt_s1[qb] += w_obs;
+            sp.sum_e_s1[qb] += e_w;
+        }
+        if (record_mm_and_dp) {
+            int rb = base2idx(ref[wi]);
+            if (rb >= 0) {
+                if (qb == rb) {
+                    sp.mq_sum_ref += mq_e; sp.mq_cnt_ref++;
+                    sp.sum_d_ref += static_cast<float>(d_raw_e);
+                    sp.cnt_d_ref++;
+                } else {
+                    sp.mq_sum_alt += mq_e; sp.mq_cnt_alt++;
+                    all_mismatches.push_back({rid_e, static_cast<uint32_t>(wi),
+                                              static_cast<uint8_t>(qb), static_cast<uint8_t>(bq),
+                                              static_cast<uint8_t>(st_e), mq_e, d_raw_e});
+                }
+            }
+        }
+    };
+    auto flush_single_mate = [&](uint32_t rid_m, PendingMate& pm) {
+        for (const auto& ob : pm.bases) {
+            emit_pile_base(rid_m, ob.wi, ob.qb, ob.bq, pm.strand, pm.mapq, ob.d_raw, ob.in_span != 0, false, true);
+        }
+        for (auto& io : pm.indels) small_indels.push_back(std::move(io));
+    };
+    auto flush_mate_pair = [&](uint32_t rid_m, PendingMate& mA, PendingMate& mB) {
+        size_t ia = 0, ib = 0;
+        const auto& ba = mA.bases;
+        const auto& bb = mB.bases;
+        while (ia < ba.size() || ib < bb.size()) {
+            if (ib >= bb.size() || (ia < ba.size() && ba[ia].wi < bb[ib].wi)) {
+                const auto& o = ba[ia++];
+                int64_t rp_o = win_beg + static_cast<int64_t>(o.wi);
+                if (mB.mapq >= STEP1C_MIN_MAPQ && rp_o >= mB.aln_pos && rp_o < mB.aln_end) continue; // Mate B deleted/skipped this position
+                emit_pile_base(rid_m, o.wi, o.qb, o.bq, mA.strand, mA.mapq, o.d_raw, o.in_span != 0, false, true);
+            } else if (ia >= ba.size() || bb[ib].wi < ba[ia].wi) {
+                const auto& o = bb[ib++];
+                int64_t rp_o = win_beg + static_cast<int64_t>(o.wi);
+                if (mA.mapq >= STEP1C_MIN_MAPQ && rp_o >= mA.aln_pos && rp_o < mA.aln_end) continue; // Mate A deleted/skipped this position
+                emit_pile_base(rid_m, o.wi, o.qb, o.bq, mB.strand, mB.mapq, o.d_raw, o.in_span != 0, false, true);
+            } else {
+                const auto& oa = ba[ia++];
+                const auto& ob = bb[ib++];
+                if (oa.qb != ob.qb) {
+                    // A poorly mapped mate (< STEP1C_MIN_MAPQ) does not veto a well-mapped (>= STEP1C_MIN_MAPQ) mate;
+                    // when both pass (or both fail), omit both symmetrically as a conflicting observation.
+                    bool a_ok = (mA.mapq >= STEP1C_MIN_MAPQ), b_ok = (mB.mapq >= STEP1C_MIN_MAPQ);
+                    if (a_ok && !b_ok) {
+                        emit_pile_base(rid_m, oa.wi, oa.qb, oa.bq, mA.strand, mA.mapq, oa.d_raw, oa.in_span != 0, false, true);
+                    } else if (b_ok && !a_ok) {
+                        emit_pile_base(rid_m, ob.wi, ob.qb, ob.bq, mB.strand, mB.mapq, ob.d_raw, ob.in_span != 0, false, true);
+                    }
+                    continue;
+                }
+                // Agreeing mates: rank strictly by evidence (MAPQ, then local BQ)
+                int cmp = 0;
+                if (mA.mapq != mB.mapq) cmp = (mA.mapq > mB.mapq) ? 1 : -1;
+                else if (oa.bq != ob.bq) cmp = (oa.bq > ob.bq) ? 1 : -1;
+                if (cmp > 0) {
+                    emit_pile_base(rid_m, oa.wi, oa.qb, oa.bq, mA.strand, mA.mapq, oa.d_raw, oa.in_span != 0, false, true);
+                } else if (cmp < 0) {
+                    emit_pile_base(rid_m, ob.wi, ob.qb, ob.bq, mB.strand, mB.mapq, ob.d_raw, ob.in_span != 0, false, true);
+                } else if (mA.strand != mB.strand) {
+                    // Tied (MAPQ, BQ) on opposite strands: exact 0.5/0.5 symmetric strand split (1 total molecule!)
+                    uint32_t d_avg = (static_cast<uint32_t>(oa.d_raw) + static_cast<uint32_t>(ob.d_raw)) / 2u;
+                    bool sp_both = (oa.in_span != 0) || (ob.in_span != 0);
+                    emit_pile_base(rid_m, oa.wi, oa.qb, oa.bq, mA.strand, mA.mapq, d_avg, sp_both, true, true);
+                    emit_pile_base(rid_m, ob.wi, ob.qb, ob.bq, mB.strand, mB.mapq, d_avg, sp_both, true, false);
+                } else {
+                    uint32_t d_avg = (static_cast<uint32_t>(oa.d_raw) + static_cast<uint32_t>(ob.d_raw)) / 2u;
+                    bool sp_both = (oa.in_span != 0) || (ob.in_span != 0);
+                    emit_pile_base(rid_m, oa.wi, oa.qb, oa.bq, mA.strand, mA.mapq, d_avg, sp_both, false, true);
+                }
+            }
+        }
+        // Symmetric STEP 1B indel-vs-REF conflict check: if Mate A carries an indel and placed Mate B
+        // spans [gpos - 4, gpos + |glen| + 4] without any nearby indel (REF), omit the conflicting observation!
+        auto emit_nonconflicting_indels = [&](std::vector<IndelObs>& src_inds, const PendingMate& other) {
+            for (auto& io : src_inds) {
+                int64_t g_end = io.pos0 + (io.len < 0 ? -io.len : 1);
+                bool other_spans = (other.mapq >= STEP1C_MIN_MAPQ && other.aln_pos <= io.pos0 - 4 && other.aln_end >= g_end + 4);
+                if (other_spans) {
+                    bool other_has_gap = false;
+                    for (const auto& oio : other.indels) {
+                        if (std::abs(oio.pos0 - io.pos0) <= 12) { other_has_gap = true; break; }
+                    }
+                    if (!other_has_gap) continue; // Conflicting (INDEL vs REF) molecule — omit symmetrically!
+                }
+                small_indels.push_back(std::move(io));
+            }
+        };
+        emit_nonconflicting_indels(mA.indels, mB);
+        emit_nonconflicting_indels(mB.indels, mA);
+    };
 
     HtsItrPtr it(sam_itr_queryi(idx_raw, tid, win_beg, win_end));
     Bam1Ptr b(bam_init1());
@@ -318,19 +491,7 @@ inline ChunkResult process_chunk(
                     rm.nm_rate = 0.5f * (rm.nm_rate + nm_rate);
                 }
             }
-            if ((flg & BAM_FREAD1) && mapq >= STEP1C_MIN_MAPQ && aln_end > core_beg && aln_pos < core_end) {
-                auto& rm_r1 = reads_meta[rid];
-                read_clip_span(b.get(), aln_pos, aln_end, rm_r1.r1_phys_beg, rm_r1.r1_phys_end);
-                rm_r1.r1_aln_pos = aln_pos;
-                rm_r1.r1_mapq = mapq;
-                rm_r1.has_r1 = true;
-            }
-            if ((flg & BAM_FPAIRED) && (flg & BAM_FREAD2) &&
-                !(flg & (BAM_FREAD1 | BAM_FMUNMAP)) && mapq >= STEP1C_MIN_MAPQ &&
-                aln_end > core_beg && aln_pos < core_end) {
-                reads_meta[rid].r2_aln_pos = aln_pos;
-                reads_meta[rid].r2_aln_end = aln_end;
-            }
+
         } else {
             rid = static_cast<uint32_t>(reads_meta.size());
             qname_to_id.emplace(bam_get_qname(b.get()), rid);
@@ -387,15 +548,20 @@ inline ChunkResult process_chunk(
         int raw_r_hclip = (n_cig > 1 && bam_cigar_op(cig[n_cig - 1]) == BAM_CHARD_CLIP) ? bam_cigar_oplen(cig[n_cig - 1]) : 0;
         int raw_qlen = qlen + raw_l_hclip + raw_r_hclip;
 
-        struct RawGap { int64_t pos; int32_t len; std::string seq; int d_raw; bool in_span; };
+        struct RawGap { int64_t pos; int32_t len; std::string seq; int d_raw; bool in_span; uint8_t bq_loc; };
         std::vector<RawGap> read_gaps;
 
         int smarg = std::clamp(static_cast<int>(0.07 * cm.mean_rlen), 6, 10);
-        int64_t mate_ov_beg = -1, mate_ov_end = -1;
-        if (cm.is_paired && (flg & BAM_FREAD2) && !(flg & BAM_FMUNMAP) && b->core.mtid == tid) {
-            int64_t mb = b->core.mpos;
-            int64_t me = mb + qlen;
-            if (mb < aln_end && me > aln_pos) { mate_ov_beg = mb; mate_ov_end = me; }
+        // Buffer ONLY paired-end reads whose mate may overlap this read (symmetric across R1 & R2!)
+        bool may_ov_mate = (cm.is_paired && (flg & BAM_FPAIRED) && !(flg & BAM_FMUNMAP) && b->core.mtid == tid &&
+                            b->core.mpos >= 0 && b->core.mpos < aln_end + 64 && b->core.mpos + qlen + 64 > aln_pos);
+        PendingMate cur_ov;
+        if (may_ov_mate) {
+            cur_ov.strand = static_cast<uint8_t>(strand);
+            cur_ov.mapq = mapq;
+            cur_ov.aln_pos = aln_pos;
+            cur_ov.aln_end = aln_end;
+            cur_ov.bases.reserve(static_cast<size_t>(qlen));
         }
         int64_t rpos = aln_pos;
         int qpos = 0;
@@ -406,48 +572,21 @@ inline ChunkResult process_chunk(
                 int64_t seg_beg = std::max(rpos, win_beg);
                 int64_t seg_end = std::min(rpos + ol, win_end);
                 for (int64_t rp = seg_beg; rp < seg_end; ++rp) {
-                    if (mate_ov_beg >= 0 && rp >= mate_ov_beg && rp < mate_ov_end) continue;
                     int qp = qpos + static_cast<int>(rp - rpos);
                     if (qp < 0 || qp >= qlen) break;
                     size_t wi = static_cast<size_t>(rp - win_beg);
                     int qb = bam_base2idx(bam_seqi(seq, qp));
                     if (qb < 0) continue;
-                    int rb = base2idx(ref[wi]);
                     int bq = qual[qp];
-                    auto& sp = pile[wi];
-                    if (sp.tot_dp < 2000000000u) { sp.tot_dp++; total_dp[wi]++; }
-                    double e_bq_raw = cm.sub_alt_err(strand, bq);
-                    double e_mq = std::pow(10.0, -0.1 * static_cast<double>(mapq));
-                    if (rp >= aln_pos + smarg && rp + smarg < aln_end) {
-                        double w_mq = 1.0 - e_mq;
-                        if (strand == 0) { if (sp.span_s0 < 2000000000u) sp.span_s0++; sp.wspan_s0 += w_mq; }
-                        else             { if (sp.span_s1 < 2000000000u) sp.span_s1++; sp.wspan_s1 += w_mq; }
-                    }
-                    double e_site = std::clamp(e_bq_raw + (1.0 - e_bq_raw) * (e_mq / 3.0), 1e-5, 0.25);
-                    double e_tot_base = std::clamp(3.0 * e_bq_raw, 0.0, 0.75);
-                    float w_obs = static_cast<float>(std::max(0.0, 1.0 - (4.0 / 3.0) * e_tot_base) * (1.0 - e_mq));
-                    if (strand == 0) {
-                        if (sp.cnt_s0[qb] < 2000000000u) sp.cnt_s0[qb]++;
-                        sp.wcnt_s0[qb] += w_obs;
-                        sp.sum_e_s0[qb] += static_cast<float>(e_site);
+                    bool in_sp = (rp >= aln_pos + smarg && rp + smarg < aln_end);
+                    int raw_qp = raw_l_hclip + qp;
+                    uint32_t d_raw = static_cast<uint32_t>(std::max(0, std::min(raw_qp, raw_qlen - 1 - raw_qp)));
+                    if (may_ov_mate) {
+                        cur_ov.bases.push_back({static_cast<uint32_t>(wi), static_cast<uint8_t>(qb),
+                                                static_cast<uint8_t>(bq), static_cast<uint8_t>(in_sp ? 1 : 0),
+                                                static_cast<uint16_t>(std::min<uint32_t>(d_raw, 65535u))});
                     } else {
-                        if (sp.cnt_s1[qb] < 2000000000u) sp.cnt_s1[qb]++;
-                        sp.wcnt_s1[qb] += w_obs;
-                        sp.sum_e_s1[qb] += static_cast<float>(e_site);
-                    }
-                    if (rb >= 0) {
-                        int raw_qp = raw_l_hclip + qp;
-                        uint32_t d_raw = static_cast<uint32_t>(std::max(0, std::min(raw_qp, raw_qlen - 1 - raw_qp)));
-                        if (qb == rb) {
-                            sp.mq_sum_ref += mapq; sp.mq_cnt_ref++;
-                            sp.sum_d_ref += static_cast<float>(d_raw);
-                            sp.cnt_d_ref++;
-                        } else {
-                            sp.mq_sum_alt += mapq; sp.mq_cnt_alt++;
-                            all_mismatches.push_back({rid, static_cast<uint32_t>(wi),
-                                                      static_cast<uint8_t>(qb), static_cast<uint8_t>(bq),
-                                                      static_cast<uint8_t>(strand), mapq, d_raw});
-                        }
+                        emit_pile_base(rid, wi, qb, bq, strand, mapq, d_raw, in_sp, false, true);
                     }
                 }
                 rpos += ol; qpos += ol;
@@ -462,7 +601,14 @@ inline ChunkResult process_chunk(
                         for (int j = 0; j < ol; ++j) iseq.push_back(bam_base2acgtn(bam_seqi(seq, qpos + j)));
                     }
                     bool insp = (anchor >= aln_pos + smarg && anchor + smarg < aln_end);
-                    read_gaps.push_back({anchor, ol, std::move(iseq), d_raw, insp});
+                    uint8_t bq_i = 20;
+                    {
+                        int bq_sum = 0, bq_n = 0;
+                        int q_lo = std::max(0, qpos - 1), q_hi = std::min(qlen, qpos + ol + 1);
+                        for (int jq = q_lo; jq < q_hi; ++jq) if (qual[jq] != 255) { bq_sum += qual[jq]; ++bq_n; }
+                        if (bq_n > 0) bq_i = static_cast<uint8_t>(std::clamp(bq_sum / bq_n, 0, 93));
+                    }
+                    read_gaps.push_back({anchor, ol, std::move(iseq), d_raw, insp, bq_i});
                 }
                 qpos += ol;
             } else if (op == BAM_CDEL) {
@@ -471,7 +617,14 @@ inline ChunkResult process_chunk(
                     int raw_qp = raw_l_hclip + qpos;
                     int d_raw = std::max(0, std::min(raw_qp, raw_qlen - 1 - raw_qp));
                     bool insp = (anchor >= aln_pos + smarg && anchor + smarg < aln_end);
-                    read_gaps.push_back({anchor, -ol, "", d_raw, insp});
+                    uint8_t bq_d = 20;
+                    {
+                        int bq_sum = 0, bq_n = 0;
+                        int q_lo = std::max(0, qpos - 1), q_hi = std::min(qlen, qpos + 1);
+                        for (int jq = q_lo; jq < q_hi; ++jq) if (qual[jq] != 255) { bq_sum += qual[jq]; ++bq_n; }
+                        if (bq_n > 0) bq_d = static_cast<uint8_t>(std::clamp(bq_sum / bq_n, 0, 93));
+                    }
+                    read_gaps.push_back({anchor, -ol, "", d_raw, insp, bq_d});
                 }
                 rpos += ol;
             } else if (op == BAM_CSOFT_CLIP) {
@@ -529,12 +682,32 @@ inline ChunkResult process_chunk(
                 int64_t gend = (glen < 0) ? (gpos - glen) : gpos;
                 sv_sigs.push_back({st, gpos, gend, glen, rid, static_cast<uint8_t>(strand), mapq, 0, 0.5f, std::move(gseq)});
             } else if (std::abs(glen) >= 1) {
-                small_indels.push_back({gpos, glen, std::move(gseq), rid, static_cast<uint8_t>(strand), mapq, gd_raw, nm_rate, ginsp, static_cast<uint8_t>((flg & BAM_FREAD2) != 0)});
+                IndelObs io_new{gpos, glen, std::move(gseq), rid, static_cast<uint8_t>(strand), mapq, read_gaps[gi].bq_loc, gd_raw, nm_rate, ginsp};
+                if (may_ov_mate) cur_ov.indels.push_back(std::move(io_new));
+                else small_indels.push_back(std::move(io_new));
             }
             gi = gj;
         }
+        if (may_ov_mate) {
+            auto oit = pending_ov_mates.find(rid);
+            if (oit == pending_ov_mates.end()) {
+                pending_ov_mates.emplace(rid, std::move(cur_ov));
+            } else {
+                flush_mate_pair(rid, oit->second, cur_ov);
+                pending_ov_mates.erase(oit);
+            }
+        }
     }
     if (ret < -1) throw std::runtime_error("Corrupt or truncated alignment stream while processing chunk");
+    // Flush any remaining unpaired-in-window overlapping mates in deterministic rid order
+    if (!pending_ov_mates.empty()) {
+        std::vector<uint32_t> rem_rids;
+        rem_rids.reserve(pending_ov_mates.size());
+        for (const auto& kv : pending_ov_mates) rem_rids.push_back(kv.first);
+        std::sort(rem_rids.begin(), rem_rids.end());
+        for (uint32_t r_id : rem_rids) flush_single_mate(r_id, pending_ov_mates[r_id]);
+        pending_ov_mates.clear();
+    }
 
     auto hp_lens = compute_hp_lengths(ref);
     for (int64_t p = core_beg; p < core_end; ++p) {
@@ -598,15 +771,15 @@ inline ChunkResult process_chunk(
         int rb = base2idx(ref[wi]);
         if (rb < 0) continue;
 
-        int n0 = sp.cnt_s0[0] + sp.cnt_s0[1] + sp.cnt_s0[2] + sp.cnt_s0[3];
-        int n1 = sp.cnt_s1[0] + sp.cnt_s1[1] + sp.cnt_s1[2] + sp.cnt_s1[3];
-        int dp = n0 + n1;
+        int h_n0 = static_cast<int>(sp.cnt_s0[0] + sp.cnt_s0[1] + sp.cnt_s0[2] + sp.cnt_s0[3]);
+        int h_n1 = static_cast<int>(sp.cnt_s1[0] + sp.cnt_s1[1] + sp.cnt_s1[2] + sp.cnt_s1[3]);
+        int dp = (h_n0 + h_n1) / 2;
         if (dp < 2) continue;
 
         int b1 = -1, c1 = 0, b2 = -1, c2 = 0;
         for (int bb = 0; bb < 4; ++bb) {
             if (bb == rb) continue;
-            int cnt = sp.cnt_s0[bb] + sp.cnt_s1[bb];
+            int cnt = static_cast<int>(sp.cnt_s0[bb] + sp.cnt_s1[bb]) / 2;
             if (cnt > c1) { b2 = b1; c2 = c1; b1 = bb; c1 = cnt; }
             else if (cnt > c2) { b2 = bb; c2 = cnt; }
         }
@@ -615,17 +788,32 @@ inline ChunkResult process_chunk(
         if (c1 < 3 && dp >= 25) continue;
         if (static_cast<double>(c1) / dp < std::max(0.025, 2.0 * min_e) && c1 < 4) continue;
 
-        int k0_raw = sp.cnt_s0[b1], k1_raw = sp.cnt_s1[b1];
-        double e0 = (k0_raw > 0) ? std::clamp(static_cast<double>(sp.sum_e_s0[b1]) / k0_raw, 1e-5, 0.25)
-                                 : (cm.e_sub_mean[0] / 3.0);
-        double e1 = (k1_raw > 0) ? std::clamp(static_cast<double>(sp.sum_e_s1[b1]) / k1_raw, 1e-5, 0.25)
-                                 : (cm.e_sub_mean[1] / 3.0);
-        int k0 = static_cast<int>(std::llround(sp.wcnt_s0[b1]));
-        int k1 = static_cast<int>(std::llround(sp.wcnt_s1[b1]));
-        int w_n0 = static_cast<int>(std::llround(sp.wcnt_s0[0] + sp.wcnt_s0[1] + sp.wcnt_s0[2] + sp.wcnt_s0[3]));
-        int w_n1 = static_cast<int>(std::llround(sp.wcnt_s1[0] + sp.wcnt_s1[1] + sp.wcnt_s1[2] + sp.wcnt_s1[3]));
-        n0 = std::max(k0, w_n0);
-        n1 = std::max(k1, w_n1);
+        double k0_raw = 0.5 * static_cast<double>(sp.cnt_s0[b1]);
+        double k1_raw = 0.5 * static_cast<double>(sp.cnt_s1[b1]);
+        double e0 = (k0_raw > 0.0) ? std::clamp(static_cast<double>(sp.sum_e_s0[b1]) / k0_raw, 1e-5, 0.25)
+                                   : (cm.e_sub_mean[0] / 3.0);
+        double e1 = (k1_raw > 0.0) ? std::clamp(static_cast<double>(sp.sum_e_s1[b1]) / k1_raw, 1e-5, 0.25)
+                                   : (cm.e_sub_mean[1] / 3.0);
+        int k0 = 0, k1 = 0, w_n0 = 0, w_n1 = 0;
+        double w_tot0 = static_cast<double>(sp.wcnt_s0[0]) + sp.wcnt_s0[1] + sp.wcnt_s0[2] + sp.wcnt_s0[3];
+        double w_tot1 = static_cast<double>(sp.wcnt_s1[0]) + sp.wcnt_s1[1] + sp.wcnt_s1[2] + sp.wcnt_s1[3];
+        if ((sp.cnt_s0[b1] & 1u) != 0u) {
+            conserve_weighted_split(sp.wcnt_s0[b1], sp.wcnt_s1[b1], k0, k1, false);
+        } else {
+            k0 = static_cast<int>(std::llround(sp.wcnt_s0[b1]));
+            k1 = static_cast<int>(std::llround(sp.wcnt_s1[b1]));
+        }
+        if ((h_n0 & 1) != 0 || (sp.cnt_s0[b1] & 1u) != 0u) {
+            int r0 = 0, r1 = 0;
+            conserve_weighted_split(std::max(0.0, w_tot0 - static_cast<double>(sp.wcnt_s0[b1])),
+                                    std::max(0.0, w_tot1 - static_cast<double>(sp.wcnt_s1[b1])), r0, r1, true);
+            w_n0 = k0 + r0; w_n1 = k1 + r1;
+        } else {
+            w_n0 = static_cast<int>(std::llround(w_tot0));
+            w_n1 = static_cast<int>(std::llround(w_tot1));
+        }
+        int n0 = std::max(k0, w_n0);
+        int n1 = std::max(k1, w_n1);
         if (k0 + k1 < 2 || n0 + n1 < 2) continue;
         e0 = std::max(e0, 0.35 * cm.e_sub_mean[0] / 3.0);
         e1 = std::max(e1, 0.35 * cm.e_sub_mean[1] / 3.0);
@@ -653,8 +841,12 @@ inline ChunkResult process_chunk(
             cl.ma_ref_s = cl.ref_s;
             cl.ma_alt1_s = cl.alt1_s;
             cl.ma_alt2_s = std::string(1, idx2base(cl.alt2_b));
-            cl.k2_0 = sp.cnt_s0[cl.alt2_b];
-            cl.k2_1 = sp.cnt_s1[cl.alt2_b];
+            if ((sp.cnt_s0[cl.alt2_b] & 1u) != 0u) {
+                conserve_weighted_split(0.5 * sp.cnt_s0[cl.alt2_b], 0.5 * sp.cnt_s1[cl.alt2_b], cl.k2_0, cl.k2_1, true);
+            } else {
+                cl.k2_0 = static_cast<int>(sp.cnt_s0[cl.alt2_b] / 2u);
+                cl.k2_1 = static_cast<int>(sp.cnt_s1[cl.alt2_b] / 2u);
+            }
         }
         cl.k0 = k0; cl.n0 = n0; cl.k1 = k1; cl.n1 = n1;
         cl.dp = dp;
@@ -715,8 +907,8 @@ inline ChunkResult process_chunk(
         uint32_t read_id;
         uint8_t strand;
         uint8_t mapq;
-        uint8_t in_span;
-        uint8_t is_read2;
+        uint8_t bq_loc;
+        uint8_t flags; // bit0=in_span, bit1=split_strands (0 extra bytes vs v1.6.0)
         std::string ref_s;
         std::string alt_s;
     };
@@ -744,19 +936,64 @@ inline ChunkResult process_chunk(
         left_normalize_allele(ref, win_beg, p0, ra, aa);
         int32_t nlen = static_cast<int32_t>(aa.size()) - static_cast<int32_t>(ra.size());
         if (nlen == 0 || std::abs(nlen) >= 50) continue;
-        norm_indels.push_back({p0, nlen, io.read_id, io.strand, io.mapq, static_cast<uint8_t>(io.in_span ? 1 : 0), io.is_read2, std::move(ra), std::move(aa)});
+        norm_indels.push_back({p0, nlen, io.read_id, io.strand, io.mapq, io.bq_loc, static_cast<uint8_t>(io.in_span ? 1 : 0), std::move(ra), std::move(aa)});
+    }
+    // Deduplicate same-fragment overlapping mates symmetrically by evidence (MAPQ, then local BQ, then span;
+    // zero R1/R2 or strand preference). Disagreeing placed mates of the same molecule are treated as a conflicting
+    // observation and omitted with no fixed mate order.
+    std::sort(norm_indels.begin(), norm_indels.end(), [](const NormIndel& a, const NormIndel& b) {
+        if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
+        if (a.read_id != b.read_id) return a.read_id < b.read_id;
+        if (a.mapq != b.mapq) return a.mapq > b.mapq;
+        if (a.bq_loc != b.bq_loc) return a.bq_loc > b.bq_loc;
+        if ((a.flags & 1) != (b.flags & 1)) return (a.flags & 1) > (b.flags & 1);
+        if (a.len != b.len) return a.len < b.len;
+        return a.alt_s < b.alt_s;
+    });
+    {
+        size_t out_n = 0;
+        size_t i = 0;
+        while (i < norm_indels.size()) {
+            size_t j = i + 1;
+            while (j < norm_indels.size() && norm_indels[j].pos0 == norm_indels[i].pos0 &&
+                   norm_indels[j].read_id == norm_indels[i].read_id) ++j;
+            if (j == i + 1) {
+                if (out_n != i) norm_indels[out_n] = std::move(norm_indels[i]);
+                ++out_n;
+            } else {
+                bool conflict = false;
+                int32_t ref_len = norm_indels[i].len;
+                const std::string& ref_alt = norm_indels[i].alt_s;
+                if (cm.is_paired) {
+                    for (size_t k = i + 1; k < j; ++k) {
+                        if (norm_indels[k].mapq >= STEP1C_MIN_MAPQ &&
+                            (norm_indels[k].len != ref_len || norm_indels[k].alt_s != ref_alt)) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if (!conflict) {
+                    for (size_t k = i + 1; k < j; ++k) {
+                        if (norm_indels[k].mapq == norm_indels[i].mapq &&
+                            norm_indels[k].bq_loc == norm_indels[i].bq_loc &&
+                            norm_indels[k].strand != norm_indels[i].strand) {
+                            norm_indels[i].flags |= 2;
+                            break;
+                        }
+                    }
+                    if (out_n != i) norm_indels[out_n] = std::move(norm_indels[i]);
+                    ++out_n;
+                }
+            }
+            i = j;
+        }
+        norm_indels.resize(out_n);
     }
     std::sort(norm_indels.begin(), norm_indels.end(), [](const NormIndel& a, const NormIndel& b) {
         if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
         if (a.len != b.len) return a.len < b.len;
-        if (a.read_id != b.read_id) return a.read_id < b.read_id;
-        bool a_nz = (a.mapq > 0), b_nz = (b.mapq > 0);
-        if (a_nz != b_nz) return a_nz > b_nz;
-        if (a.is_read2 != b.is_read2) return a.is_read2 < b.is_read2;
-        if (a.mapq != b.mapq) return a.mapq > b.mapq;
-        if (a.in_span != b.in_span) return a.in_span > b.in_span;
-        if (a.strand != b.strand) return a.strand < b.strand;
-        return a.alt_s < b.alt_s;
+        return a.read_id < b.read_id;
     });
 
     struct IndelGroup {
@@ -780,8 +1017,13 @@ inline ChunkResult process_chunk(
         size_t wi = static_cast<size_t>(p0 - win_beg);
         if (wi >= W || (ni_j - ni_i) < 2) { ni_i = ni_j; continue; }
 
-        int n0_span = static_cast<int>(std::llround(pile[wi].wspan_s0));
-        int n1_span = static_cast<int>(std::llround(pile[wi].wspan_s1));
+        int n0_span = 0, n1_span = 0;
+        if ((pile[wi].span_s0 & 1u) != 0u) {
+            conserve_weighted_split(pile[wi].wspan_s0, pile[wi].wspan_s1, n0_span, n1_span, false);
+        } else {
+            n0_span = static_cast<int>(std::llround(pile[wi].wspan_s0));
+            n1_span = static_cast<int>(std::llround(pile[wi].wspan_s1));
+        }
         int dp_span = n0_span + n1_span;
         int dp_full = std::max<int>(dp_span, total_dp[wi]);
         if (dp_full < 3) { ni_i = ni_j; continue; }
@@ -811,6 +1053,7 @@ inline ChunkResult process_chunk(
             g.ref_s = norm_indels[gi_s].ref_s;
             g.alt_s = norm_indels[gi_s].alt_s;
             double ws0 = 0.0, ws1 = 0.0, ws0_insp = 0.0, ws1_insp = 0.0;
+            int n_tied_g = 0;
             uint32_t prev_rid = UINT32_MAX;
             for (size_t k = gi_s; k < gi_e; ++k) {
                 const auto& x = norm_indels[k];
@@ -818,19 +1061,33 @@ inline ChunkResult process_chunk(
                 prev_rid = x.read_id;
                 double w_mq = 1.0 - std::pow(10.0, -0.1 * static_cast<double>(x.mapq));
                 if (w_mq <= 0.0) continue;
-                if (x.strand == 0) { ws0 += w_mq; if (x.in_span) ws0_insp += w_mq; }
-                else               { ws1 += w_mq; if (x.in_span) ws1_insp += w_mq; }
+                bool x_insp = ((x.flags & 1) != 0);
+                if ((x.flags & 2) != 0) {
+                    ++n_tied_g;
+                    ws0 += 0.5 * w_mq; ws1 += 0.5 * w_mq;
+                    if (x_insp) { ws0_insp += 0.5 * w_mq; ws1_insp += 0.5 * w_mq; }
+                } else if (x.strand == 0) {
+                    ws0 += w_mq; if (x_insp) ws0_insp += w_mq;
+                } else {
+                    ws1 += w_mq; if (x_insp) ws1_insp += w_mq;
+                }
                 g.mq_sum += w_mq * x.mapq;
                 g.w_mq_sum += w_mq;
                 if (cur_len > 0) g.seqs.push_back(x.alt_s.substr(1));
                 g.reads.push_back({x.read_id, x.strand});
             }
-            int tot = static_cast<int>(std::llround(ws0 + ws1));
-            g.s0 = std::clamp(static_cast<int>(std::llround(ws0)), 0, tot);
-            g.s1 = tot - g.s0;
-            int tot_insp = std::min(tot, static_cast<int>(std::llround(ws0_insp + ws1_insp)));
-            g.s0_insp = std::clamp(static_cast<int>(std::llround(ws0_insp)), 0, std::min(g.s0, tot_insp));
-            g.s1_insp = std::min(g.s1, tot_insp - g.s0_insp);
+            if ((n_tied_g & 1) != 0) {
+                conserve_weighted_split(ws0, ws1, g.s0, g.s1, false);
+                conserve_weighted_split(ws0_insp, ws1_insp, g.s0_insp, g.s1_insp, false);
+            } else {
+                g.s0 = static_cast<int>(std::llround(ws0));
+                g.s1 = static_cast<int>(std::llround(ws1));
+                g.s0_insp = static_cast<int>(std::llround(ws0_insp));
+                g.s1_insp = static_cast<int>(std::llround(ws1_insp));
+            }
+            int tot = g.s0 + g.s1;
+            g.s0_insp = std::min(g.s0, g.s0_insp);
+            g.s1_insp = std::min(g.s1, g.s1_insp);
             if (tot >= 2) groups.push_back(std::move(g));
             gi_s = gi_e;
         }
@@ -1155,6 +1412,21 @@ inline ChunkResult process_chunk(
             int n_explain_ind = 0, n_need_snp = 0;
             std::vector<std::pair<uint32_t, uint8_t>> a1_reads;
             std::vector<uint32_t> a2_reads;
+            struct MateObs {
+                uint32_t rid;
+                uint8_t mapq;
+                uint8_t bq_loc;
+                uint8_t st;
+                uint8_t is_clipped;
+                int8_t cls;
+                int8_t hp_oi;
+                int8_t has_soft;
+                int8_t snp_won;
+                int64_t aln_pos;
+                int64_t aln_end;
+                double llr_soft;
+            };
+            std::vector<MateObs> mate_obs;
         };
         std::vector<RealignWin> rwins;
 
@@ -1449,57 +1721,42 @@ inline ChunkResult process_chunk(
                 auto qit_re = qname_to_id.find(bam_get_qname(rb_ptr.get()));
                 if (qit_re != qname_to_id.end()) re_rid = qit_re->second;
                 cidx.build(rb_ptr.get());
-                const ReadMeta* spanning_mate = nullptr;
-                if (cm.is_paired && (flg & BAM_FPAIRED) && (flg & BAM_FREAD1) &&
-                    !(flg & (BAM_FREAD2 | BAM_FMUNMAP)) && rb_ptr->core.mtid == tid &&
-                    rb_ptr->core.mpos >= 0 && re_rid < reads_meta.size()) {
-                    const auto& rm = reads_meta[re_rid];
-                    if (rm.r2_aln_pos == rb_ptr->core.mpos) spanning_mate = &rm;
-                }
+                uint8_t re_mq = rb_ptr->core.qual;
+                int64_t re_aln_pos = rb_ptr->core.pos;
+                int64_t re_aln_end = bam_endpos(rb_ptr.get());
+                const uint8_t* re_qual = bam_get_qual(rb_ptr.get());
+                int re_qlen = rb_ptr->core.l_qseq;
+                auto mean_win_bq = [&](int64_t cbeg, int64_t cend) -> uint8_t {
+                    int bq_sum = 0, bq_n = 0;
+                    int q_lo = std::max(0, static_cast<int>(cbeg - re_aln_pos));
+                    int q_hi = std::min(re_qlen, static_cast<int>(cend - re_aln_pos) + 1);
+                    for (int jq = q_lo; jq < q_hi; ++jq) if (re_qual[jq] != 255) { bq_sum += re_qual[jq]; ++bq_n; }
+                    return (bq_n > 0) ? static_cast<uint8_t>(std::clamp(bq_sum / bq_n, 0, 93)) : 20;
+                };
 
                 for (size_t wi_r = active_lo; wi_r < rwins.size(); ++wi_r) {
                     auto& rw = rwins[wi_r];
                     if (rw.core_beg > r_end + 16) break;
-                    // A clipped R1 past the bound cannot suppress R2. Count only R2
-                    // when its accepted alignment spans the window without clips.
-                    if (spanning_mate && rb_ptr->core.pos > rw.core_end + 16 &&
-                        spanning_mate->r2_aln_pos <= rw.core_beg - 6 &&
-                        spanning_mate->r2_aln_end >= rw.core_end + 6) continue;
                     if (r_beg > rw.core_beg - 6 || r_end < rw.core_end + 6) continue;
-                    // Deduplicate overlapping paired-end mates symmetrically across strands (skip R2 only when R1 spans core with aligned start <= rw.core_end + 16)
-                    if (cm.is_paired && (flg & BAM_FREAD2) && !(flg & BAM_FREAD1) && re_rid != UINT32_MAX && re_rid < reads_meta.size()) {
-                        const auto& rm_ov = reads_meta[re_rid];
-                        if (rm_ov.has_r1 && rm_ov.r1_mapq >= STEP1C_MIN_MAPQ &&
-                            rm_ov.r1_aln_pos <= rw.core_end + 16 &&
-                            rm_ov.r1_phys_beg <= rw.core_beg - 6 && rm_ov.r1_phys_end >= rw.core_end + 6) {
-                            continue;
-                        }
-                    }
                     if (!rw.is_snp_check) {
-                        if (st == 0) rw.span_s0++; else rw.span_s1++;
                         const auto& cl_ref = cands[rw.cand_idx];
+                        int8_t obs_cls = 3, obs_hp_oi = -1, obs_has_soft = 0, obs_snp_won = 0;
+                        uint8_t obs_clipped = 0;
+                        double obs_llr = 0.0;
                         int32_t clean_len = read_clean_window_indel_indexed(rb_ptr.get(), cidx, ref, win_beg, rw.env_beg, rw.env_end, rw.core_beg, rw.core_end);
                         if (clean_len != INT32_MIN) {
-                            if (rw.use_hp_ladder) {
-                                int oi = std::clamp(3 + clean_len, 0, 6);
-                                if (st == 0) rw.hp_hist_s0[oi]++; else rw.hp_hist_s1[oi]++;
-                                if (re_rid != UINT32_MAX) {
-                                    rw.hp_reads[oi].push_back({re_rid, static_cast<uint8_t>(st)});
-                                    rw.hp_obs.push_back({re_rid, static_cast<uint8_t>(oi), static_cast<uint8_t>(st)});
-                                }
-                            }
+                            if (rw.use_hp_ladder) obs_hp_oi = static_cast<int8_t>(std::clamp(3 + clean_len, 0, 6));
                             if (clean_len == cl_ref.indel_len) {
-                                if (st == 0) { rw.a1_s0++; rw.soft_s0.add(30.0); } else { rw.a1_s1++; rw.soft_s1.add(30.0); }
-                                if (re_rid != UINT32_MAX) rw.a1_reads.push_back({re_rid, static_cast<uint8_t>(st)});
+                                obs_cls = 1; obs_has_soft = 1; obs_llr = 30.0;
                             } else if (rw.has_alt2 && clean_len == cl_ref.alt2_len) {
-                                if (st == 0) rw.a2_s0++; else rw.a2_s1++;
-                                if (re_rid != UINT32_MAX) rw.a2_reads.push_back(re_rid);
+                                obs_cls = 2;
                             } else {
-                                if (st == 0) rw.soft_s0.add(-30.0); else rw.soft_s1.add(-30.0);
-                                if (clean_len == 0) { if (st == 0) rw.r_s0++; else rw.r_s1++; }
+                                obs_has_soft = 1; obs_llr = -30.0;
+                                obs_cls = (clean_len == 0) ? 0 : 3;
                             }
                         } else {
                             bool is_clipped = (cidx.aln_beg > rw.env_beg || cidx.aln_end < rw.env_end);
+                            obs_clipped = is_clipped ? 1 : 0;
                             int cpad = is_clipped ? (rw.max_indel_abs + 12) : 0;
                             if (!extract_read_window_seq_indexed(rb_ptr.get(), cidx, rw.env_beg, rw.env_end, rw.core_beg, rw.core_end, rslice, cpad, true)) continue;
                             auto r_rle = rle_encode(rslice);
@@ -1521,18 +1778,14 @@ inline ChunkResult process_chunk(
                                     double ls = rle_forward_loglik(r_rle, is_clipped ? rw.rle_snp_ext : rw.rle_snp, cm, st, -1, is_clipped);
                                     if (ls > best_v + 1e-6) { best_oi = 3; ll_r = std::max(ll_r, ls); }
                                 }
-                                if (st == 0) rw.hp_hist_s0[best_oi]++; else rw.hp_hist_s1[best_oi]++;
-                                if (re_rid != UINT32_MAX) {
-                                    rw.hp_reads[best_oi].push_back({re_rid, static_cast<uint8_t>(st)});
-                                    rw.hp_obs.push_back({re_rid, static_cast<uint8_t>(best_oi), static_cast<uint8_t>(st)});
-                                }
+                                obs_hp_oi = static_cast<int8_t>(best_oi);
                             } else if (is_clipped) {
                                 ll_r  = rle_forward_loglik(r_rle, rw.rle_ref_ext,  cm, st, -1, true);
                                 ll_a1 = rle_forward_loglik(r_rle, rw.rle_alt1_ext, cm, st, -1, true);
                                 if (rw.has_alt2) ll_a2 = rle_forward_loglik(r_rle, rw.rle_alt2_ext, cm, st, -1, true);
                                 if (rw.has_snp) {
                                     double ls = rle_forward_loglik(r_rle, rw.rle_snp_ext, cm, st, -1, true);
-                                    if (ls > std::max(ll_r, ll_a1) + 1e-6) rw.n_snp_wins++;
+                                    if (ls > std::max(ll_r, ll_a1) + 1e-6) obs_snp_won = 1;
                                     ll_r = std::max(ll_r, ls);
                                 }
                                 if (rw.has_alt1_snp) ll_a1 = std::max(ll_a1, rle_forward_loglik(r_rle, rw.rle_alt1_snp_ext, cm, st, -1, true));
@@ -1544,7 +1797,7 @@ inline ChunkResult process_chunk(
                                 if (rw.has_nbr_hi) ll_nbr = std::max(ll_nbr, rle_forward_loglik(r_rle, rw.rle_nbr_hi, cm, st, -1, false));
                                 if (rw.has_snp) {
                                     double ls = rle_forward_loglik(r_rle, rw.rle_snp, cm, st, -1, false);
-                                    if (ls > std::max(ll_r, ll_a1) + 1e-6) rw.n_snp_wins++;
+                                    if (ls > std::max(ll_r, ll_a1) + 1e-6) obs_snp_won = 1;
                                     ll_r = std::max(ll_r, ls);
                                 }
                                 if (rw.has_alt1_snp) ll_a1 = std::max(ll_a1, rle_forward_loglik(r_rle, rw.rle_alt1_snp, cm, st, -1, false));
@@ -1552,21 +1805,43 @@ inline ChunkResult process_chunk(
                             double best_ll = std::max({ll_r, ll_a1, ll_a2, ll_nbr});
                             bool a2_won = (rw.has_alt2 && ll_a2 == best_ll && ll_a2 > std::max({ll_r, ll_a1, ll_nbr}) + 1e-6);
                             if (a2_won) {
-                                if (st == 0) rw.a2_s0++; else rw.a2_s1++;
-                                if (re_rid != UINT32_MAX) rw.a2_reads.push_back(re_rid);
+                                obs_cls = 2;
                             } else {
                                 if (!rw.use_hp_ladder && ll_a1 > -1e20 && ll_r > -1e20) {
                                     double ll_ref_comp = (ll_nbr > -1e20) ? std::max(ll_r, ll_nbr) : ll_r;
-                                    double llr_soft = std::clamp(ll_a1 - ll_ref_comp, -25.0, 25.0);
-                                    if (st == 0) rw.soft_s0.add(llr_soft); else rw.soft_s1.add(llr_soft);
+                                    obs_has_soft = 1;
+                                    obs_llr = std::clamp(ll_a1 - ll_ref_comp, -25.0, 25.0);
                                 }
-                                if (ll_a1 == best_ll && ll_a1 > std::max({ll_r, ll_a2, ll_nbr}) + 1e-6) {
+                                if (ll_a1 == best_ll && ll_a1 > std::max({ll_r, ll_a2, ll_nbr}) + 1e-6) obs_cls = 1;
+                                else if (ll_r == best_ll && ll_r > std::max(ll_a1, ll_a2) + 1e-6) obs_cls = 0;
+                            }
+                        }
+                        if (!cm.is_paired || re_rid == UINT32_MAX) {
+                            if (st == 0) rw.span_s0++; else rw.span_s1++;
+                            if (obs_snp_won) rw.n_snp_wins++;
+                            if (rw.use_hp_ladder && obs_hp_oi >= 0) {
+                                if (st == 0) rw.hp_hist_s0[obs_hp_oi]++; else rw.hp_hist_s1[obs_hp_oi]++;
+                                if (re_rid != UINT32_MAX) {
+                                    rw.hp_reads[obs_hp_oi].push_back({re_rid, static_cast<uint8_t>(st)});
+                                    rw.hp_obs.push_back({re_rid, static_cast<uint8_t>(obs_hp_oi), static_cast<uint8_t>(st)});
+                                }
+                            }
+                            if (obs_cls == 2) {
+                                if (st == 0) rw.a2_s0++; else rw.a2_s1++;
+                                if (re_rid != UINT32_MAX) rw.a2_reads.push_back(re_rid);
+                            } else {
+                                if (obs_has_soft) { if (st == 0) rw.soft_s0.add(obs_llr); else rw.soft_s1.add(obs_llr); }
+                                if (obs_cls == 1) {
                                     if (st == 0) rw.a1_s0++; else rw.a1_s1++;
                                     if (re_rid != UINT32_MAX) rw.a1_reads.push_back({re_rid, static_cast<uint8_t>(st)});
-                                } else if (ll_r == best_ll && ll_r > std::max(ll_a1, ll_a2) + 1e-6) {
+                                } else if (obs_cls == 0) {
                                     if (st == 0) rw.r_s0++; else rw.r_s1++;
                                 }
                             }
+                        } else {
+                            rw.mate_obs.push_back({re_rid, re_mq, mean_win_bq(rw.core_beg, rw.core_end),
+                                static_cast<uint8_t>(st), obs_clipped, obs_cls, obs_hp_oi, obs_has_soft, obs_snp_won,
+                                re_aln_pos, re_aln_end, obs_llr});
                         }
                     } else {
                         if (!extract_read_window_seq_indexed(rb_ptr.get(), cidx, rw.env_beg, rw.env_end, rw.core_beg, rw.core_end, rslice)) continue;
@@ -1584,6 +1859,139 @@ inline ChunkResult process_chunk(
                 }
             }
             if (rret < -1) throw std::runtime_error("Corrupt or truncated alignment stream during realignment");
+
+            // Symmetric, molecule-conserving per-molecule consolidation of paired-end STEP 1C observations:
+            // Rank mates strictly by evidence (aligned unclipped -> MAPQ -> local BQ; zero R1/R2 or strand preference).
+            // Tied agreeing FR pairs conserve EXACT molecule count s0 + s1 == u0 + u1 + t across every counter!
+            // Disagreeing aligned mates are omitted as conflicting observations with no fixed mate order.
+            for (auto& rw : rwins) {
+                if (rw.is_snp_check || rw.mate_obs.empty()) continue;
+                using MO = decltype(rw.mate_obs)::value_type;
+                std::sort(rw.mate_obs.begin(), rw.mate_obs.end(), [](const MO& a, const MO& b) {
+                    if (a.rid != b.rid) return a.rid < b.rid;
+                    if (a.is_clipped != b.is_clipped) return a.is_clipped < b.is_clipped;
+                    if (a.mapq != b.mapq) return a.mapq > b.mapq;
+                    if (a.bq_loc != b.bq_loc) return a.bq_loc > b.bq_loc;
+                    if (a.aln_pos != b.aln_pos) return a.aln_pos < b.aln_pos;
+                    if (a.aln_end != b.aln_end) return a.aln_end < b.aln_end;
+                    if (a.cls != b.cls) return a.cls < b.cls;
+                    return a.hp_oi < b.hp_oi;
+                });
+                int u_a1_0 = 0, u_a1_1 = 0, t_a1 = 0;
+                int u_a2_0 = 0, u_a2_1 = 0, t_a2 = 0;
+                int u_r_0  = 0, u_r_1  = 0, t_r  = 0;
+                int u_o_0  = 0, u_o_1  = 0, t_o  = 0;
+                int u_kc_0 = 0, u_kc_1 = 0, t_kc = 0;
+                int u_rc_0 = 0, u_rc_1 = 0, t_rc = 0;
+                std::array<int, 7> u_hp0{}, u_hp1{}, t_hp{};
+                std::vector<float> tied_uncert_llrs;
+                int tied_ph_idx = 0;
+                size_t mi = 0;
+                while (mi < rw.mate_obs.size()) {
+                    size_t mj = mi + 1;
+                    while (mj < rw.mate_obs.size() && rw.mate_obs[mj].rid == rw.mate_obs[mi].rid) ++mj;
+                    bool conflict = false;
+                    bool tied_opp_strand = false;
+                    bool any_snp_won = (rw.mate_obs[mi].snp_won != 0);
+                    double tied_llr = rw.mate_obs[mi].has_soft ? rw.mate_obs[mi].llr_soft : 0.0;
+                    int tied_n = rw.mate_obs[mi].has_soft ? 1 : 0;
+                    if (mj > mi + 1) {
+                        for (size_t mk = mi + 1; mk < mj; ++mk) {
+                            if (rw.mate_obs[mi].is_clipped == 0 && rw.mate_obs[mk].is_clipped != 0) continue;
+                            if (rw.mate_obs[mk].cls != rw.mate_obs[mi].cls ||
+                                (rw.use_hp_ladder && rw.mate_obs[mk].hp_oi != rw.mate_obs[mi].hp_oi)) {
+                                conflict = true;
+                                break;
+                            }
+                            if (rw.mate_obs[mk].is_clipped == rw.mate_obs[mi].is_clipped &&
+                                rw.mate_obs[mk].mapq == rw.mate_obs[mi].mapq &&
+                                rw.mate_obs[mk].bq_loc == rw.mate_obs[mi].bq_loc) {
+                                if (rw.mate_obs[mk].st != rw.mate_obs[mi].st) tied_opp_strand = true;
+                                if (rw.mate_obs[mk].snp_won) any_snp_won = true;
+                                if (rw.mate_obs[mk].has_soft) { tied_llr += rw.mate_obs[mk].llr_soft; ++tied_n; }
+                            }
+                        }
+                    }
+                    if (!conflict) {
+                        const auto& mo = rw.mate_obs[mi];
+                        uint8_t ph_st = tied_opp_strand ? static_cast<uint8_t>((tied_ph_idx++) & 1) : mo.st;
+                        if (any_snp_won) rw.n_snp_wins++;
+                        if (rw.use_hp_ladder && mo.hp_oi >= 0) {
+                            if (tied_opp_strand) t_hp[mo.hp_oi]++;
+                            else if (mo.st == 0) u_hp0[mo.hp_oi]++;
+                            else                 u_hp1[mo.hp_oi]++;
+                            rw.hp_reads[mo.hp_oi].push_back({mo.rid, ph_st});
+                            rw.hp_obs.push_back({mo.rid, static_cast<uint8_t>(mo.hp_oi), ph_st});
+                        }
+                        if (mo.cls == 2) {
+                            if (tied_opp_strand) t_a2++; else if (mo.st == 0) u_a2_0++; else u_a2_1++;
+                            rw.a2_reads.push_back(mo.rid);
+                        } else {
+                            if (tied_n > 0) {
+                                double avg_llr = tied_llr / static_cast<double>(tied_n);
+                                if (tied_opp_strand) {
+                                    if (avg_llr >= 20.0) t_kc++;
+                                    else if (avg_llr <= -20.0) t_rc++;
+                                    else tied_uncert_llrs.push_back(static_cast<float>(avg_llr));
+                                } else {
+                                    if (avg_llr >= 20.0) { if (mo.st == 0) u_kc_0++; else u_kc_1++; }
+                                    else if (avg_llr <= -20.0) { if (mo.st == 0) u_rc_0++; else u_rc_1++; }
+                                    else if (mo.st == 0) rw.soft_s0.llrs.push_back(static_cast<float>(avg_llr));
+                                    else                 rw.soft_s1.llrs.push_back(static_cast<float>(avg_llr));
+                                }
+                            }
+                            if (mo.cls == 1) {
+                                if (tied_opp_strand) t_a1++; else if (mo.st == 0) u_a1_0++; else u_a1_1++;
+                                rw.a1_reads.push_back({mo.rid, ph_st});
+                            } else if (mo.cls == 0) {
+                                if (tied_opp_strand) t_r++; else if (mo.st == 0) u_r_0++; else u_r_1++;
+                            } else {
+                                if (tied_opp_strand) t_o++; else if (mo.st == 0) u_o_0++; else u_o_1++;
+                            }
+                        }
+                    }
+                    mi = mj;
+                }
+                // Conserve EXACT molecule count across all allele classes AND span (a1 + r + a2 + other == span EXACTLY!)
+                int c_a1_0 = 0, c_a1_1 = 0, c_a2_0 = 0, c_a2_1 = 0, c_r_0 = 0, c_r_1 = 0, c_o_0 = 0, c_o_1 = 0;
+                conserve_pair_split(u_a1_0, u_a1_1, t_a1, c_a1_0, c_a1_1, false);
+                conserve_pair_split(u_r_0,  u_r_1,  t_r,  c_r_0,  c_r_1,  true);
+                conserve_pair_split(u_a2_0, u_a2_1, t_a2, c_a2_0, c_a2_1, false);
+                conserve_pair_split(u_o_0,  u_o_1,  t_o,  c_o_0,  c_o_1,  true);
+                rw.a1_s0   += c_a1_0; rw.a1_s1   += c_a1_1;
+                rw.a2_s0   += c_a2_0; rw.a2_s1   += c_a2_1;
+                rw.r_s0    += c_r_0;  rw.r_s1    += c_r_1;
+                rw.span_s0 += c_a1_0 + c_a2_0 + c_r_0 + c_o_0;
+                rw.span_s1 += c_a1_1 + c_a2_1 + c_r_1 + c_o_1;
+                int kc0 = 0, kc1 = 0, rc0 = 0, rc1 = 0;
+                conserve_pair_split(u_kc_0, u_kc_1, t_kc, kc0, kc1, false);
+                conserve_pair_split(u_rc_0, u_rc_1, t_rc, rc0, rc1, true);
+                rw.soft_s0.k_cert += kc0; rw.soft_s1.k_cert += kc1;
+                rw.soft_s0.r_cert += rc0; rw.soft_s1.r_cert += rc1;
+                if (!tied_uncert_llrs.empty()) {
+                    std::sort(tied_uncert_llrs.begin(), tied_uncert_llrs.end(), std::greater<float>());
+                    size_t n_pairs = tied_uncert_llrs.size() / 2;
+                    for (size_t k = 0; k < n_pairs; ++k) {
+                        float v = 0.5f * (tied_uncert_llrs[2 * k] + tied_uncert_llrs[2 * k + 1]);
+                        rw.soft_s0.llrs.push_back(v);
+                        rw.soft_s1.llrs.push_back(v);
+                    }
+                    if ((tied_uncert_llrs.size() & 1) != 0) {
+                        float last_v = tied_uncert_llrs.back();
+                        if (rw.soft_s0.total() < rw.soft_s1.total()) rw.soft_s0.llrs.push_back(last_v);
+                        else if (rw.soft_s1.total() < rw.soft_s0.total()) rw.soft_s1.llrs.push_back(last_v);
+                        else rw.soft_s0.llrs.push_back(last_v);
+                    }
+                }
+                if (rw.use_hp_ladder) {
+                    for (int o = 0; o < 7; ++o) {
+                        int h0 = 0, h1 = 0;
+                        conserve_pair_split(u_hp0[o], u_hp1[o], t_hp[o], h0, h1, (o & 1) != 0);
+                        rw.hp_hist_s0[o] += h0;
+                        rw.hp_hist_s1[o] += h1;
+                    }
+                }
+            }
 
             // Uniform monotone realignment commit across all loci!
             for (const auto& rw : rwins) {
@@ -2729,7 +3137,7 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     ofs.rdbuf()->pubsetbuf(vcf_wbuf.data(), static_cast<std::streamsize>(vcf_wbuf.size()));
 
     ofs << "##fileformat=VCFv4.3\n";
-    ofs << "##source=CHIASM-v1.6.0\n";
+    ofs << "##source=CHIASM-v" << CHIASM_VERSION << "\n";
     for (const auto& c : contigs) {
         ofs << "##contig=<ID=" << c.first << ",length=" << c.second << ">\n";
     }

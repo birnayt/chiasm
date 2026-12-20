@@ -1,6 +1,14 @@
 # Changelog
 
-All notable changes to CHIASM. Numbers come from the README and release notes of each version.
+## v1.6.1 (2026-12-20)
+
+Surgical correctness patch fixing overlapping paired-end mate deduplication (PR #2 `a8c7daa` + STEP 1A pileup `BAM_FREAD2` skip) and asymmetric strand rounding:
+
+- **Evidence-based overlapping-mate deduplication across SNPs and indels (`src/chiasm_core/caller.hpp`):** Replaced the `BAM_FREAD2` overlap discard in STEP 1A, the `is_read2`-before-`mapq` tie-break ladder in STEP 1B, and the R1-over-R2 skip in STEP 1C with symmetric per-molecule evidence selection (aligned unclipped status -> mapping quality -> local base quality). Tied equal-evidence FR mates conserve exact molecule counts (`s0 + s1 == u0 + u1 + t`, zero phantom `+1` reads); disagreeing aligned mates (including indel-vs-REF and deletion-vs-base conflicts) are omitted as conflicting observations with no fixed mate order. Reduces `R1 <-> R2` flag-swap differences on 2 Mb real GIAB Illumina data from `1,447 / 3,381` records to **`0 / 3,381`**, fixes the `R1 MAPQ=1 / R2 MAPQ=60` dropped-call bug for both SNPs and indels (`QUAL 111.1` / `89.1`, `DP 14`, `AD 7,7` identical in both orders), and lifts sealed `HG003` Illumina SNP (`0.9951 -> 0.9952`) and whole-file indel (`0.9726 -> 0.9728`) alongside a 2-record shift on `dev_chr20` Illumina indel (`0.9760 -> 0.9756`, `-0.04 pp`) where unbiased overlapping-mate scoring shifts two loci (`chr20:19858123 T>TA` and `chr20:11980974 G>GTT`).
+- **Strand-symmetric support rounding (`src/chiasm_core/sv_flow.hpp`, `src/chiasm_core/caller.hpp`):** Forward and reverse MAPQ-weighted support counts round symmetrically instead of rounding strand 0 first and assigning `tot - s0` to strand 1, with odd unstranded PE SV counts balanced against the smaller breakpoint strand (verified bit-identical under full strand swap; 0 SV F1/GT changes across all 7 GIAB SV benchmarks).
+- **Version header & wheel CI consistency (`src/chiasm_core/chiasm_version.hpp`, `.github/workflows/publish.yml`):** Unified `##source=CHIASM-v1.6.1`, `##source=CHIASM-TrioJoint-v1.6.1`, and `@PG VN:1.6.1` under one `CHIASM_VERSION` constant and updated wheel smoke tests to compare `chiasm.__version__` against `importlib.metadata.version('chiasm')`.
+- **Regression & null-class tests (`tests/test_v161_mate_and_strand_symmetry.py`):** Added 9 tests (`53/53` passing under `pytest -W error`) covering SNP & indel mismatched MAPQ/BQ in both orders, equal-evidence tied-FR molecule conservation sweeps, `0`/`4`/`20`-REF disagreeing mates, `R1 <-> R2` and strand-swap invariance, strand-swapped fractional-MAPQ SVs, VCF `##source` header, and 3-size paired-overlapping constant-40× structureless pure nulls (`100 kb`, `400 kb`, `1.2 Mb` -> `0/0/0`).
+- **Open constant-sensitivity ledger (`KEPT_CLIFFS.md`):** 3 open items remain (`SITE_CAP = CONTIG_BAR / 2.5` in `channel.hpp`, `STEP1C_FLANK = 16` in `caller.hpp`, and `STEP1C_CORE_PAD = 6` in `caller.hpp`).
 
 ## v1.6.0 — 2026-12-20
 

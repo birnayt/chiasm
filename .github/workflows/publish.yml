@@ -61,7 +61,7 @@ jobs:
           CIBW_ENVIRONMENT_LINUX: "CHIASM_HTSLIB_DIR=/tmp/chiasm-htslib CHIASM_HTSLIB_STATIC=1"
           CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=15.0 CHIASM_HTSLIB_DIR=/tmp/chiasm-htslib CHIASM_HTSLIB_STATIC=1"
           CIBW_TEST_COMMAND: >-
-            python -c "import chiasm; assert chiasm.__version__ == '1.6.0';
+            python -c "import importlib.metadata, chiasm; assert chiasm.__version__ == importlib.metadata.version('chiasm');
             sc = chiasm.score_locus(15, 30, 15, 30, 0.001, 200.0, 0.001, 200.0);
             assert sc.best_gt == 1 and sc.log_bf_net > 10.0; assert hasattr(chiasm, 'align_to_bam') and hasattr(chiasm, 'call_trio_joint'); print('Wheel smoke test OK:', chiasm.__version__)"
       - name: Verify wheels with twine

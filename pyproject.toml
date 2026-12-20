@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chiasm"
-version = "1.6.0"
+version = "1.6.1"
 description = "Unified zero-tuning SNP, indel, mosaic, and structural variant caller across short and long reads."
 readme = "README.md"
 requires-python = ">=3.9"

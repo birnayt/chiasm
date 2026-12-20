@@ -44,6 +44,7 @@ static inline int omp_get_thread_num() { return 0; }
 #include <htslib/tbx.h>
 
 #include "caller.hpp"
+#include "chiasm_version.hpp"
 #include "native_align.hpp"
 
 namespace chiasm {
@@ -1623,7 +1624,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
     std::ostringstream hdr_ss;
     hdr_ss << "##fileformat=VCFv4.3\n";
-    hdr_ss << "##source=CHIASM-TrioJoint-v1.6.0\n";
+    hdr_ss << "##source=CHIASM-TrioJoint-v" << CHIASM_VERSION << "\n";
     for (size_t t = 0; t < ref_names.size(); ++t) {
         hdr_ss << "##contig=<ID=" << ref_names[t] << ",length=" << ref_seqs[t].size() << ">\n";
     }

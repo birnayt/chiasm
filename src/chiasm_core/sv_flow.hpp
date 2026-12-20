@@ -496,14 +496,18 @@ inline std::vector<SvCall> call_structural_variants(
             sum_mq += w_mq * s.mapq;
             w_mq_sum += w_mq;
         }
-        sup = static_cast<int>(std::llround(w_bp_s0 + w_bp_s1 + w_pe_sig));
+        int bp_s0 = static_cast<int>(std::llround(w_bp_s0));
+        int bp_s1 = static_cast<int>(std::llround(w_bp_s1));
+        int n_bp_sig = bp_s0 + bp_s1;
+        int n_pe_sig = static_cast<int>(std::llround(w_pe_sig));
+        sup = n_bp_sig + n_pe_sig;
         if (sup < 2) return;
-        int n_bp_sig = std::clamp(static_cast<int>(std::llround(w_bp_s0 + w_bp_s1)), 0, sup);
-        int bp_s0 = std::clamp(static_cast<int>(std::llround(w_bp_s0)), 0, n_bp_sig);
-        int bp_s1 = n_bp_sig - bp_s0;
-        int n_pe_sig = sup - n_bp_sig;
-        int s0_sup = bp_s0, s1_sup = bp_s1;
-        if (n_pe_sig > 0) { s0_sup += n_pe_sig / 2; s1_sup += (n_pe_sig - n_pe_sig / 2); }
+        int s0_sup = bp_s0 + n_pe_sig / 2;
+        int s1_sup = bp_s1 + n_pe_sig / 2;
+        if ((n_pe_sig & 1) != 0) {
+            if (bp_s0 <= bp_s1) s0_sup++;
+            else s1_sup++;
+        }
         bool pe_only = poss.empty();
         if (pe_only) {
             for (const auto& kv : by_read) {

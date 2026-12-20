@@ -10,6 +10,7 @@ CHIASM replaces multi-tool pipelines (`bcftools`, `FreeBayes`, `GATK`, `Clair3`,
 
 ## Known issues (1.6.0)
 
+- **Overlapping read pairs with mismatched mapping quality (from PR #2):** When the two reads of a pair overlap a site, the caller keeps read 1 over read 2 whenever read 1 has any non-zero mapping quality. With a poorly mapped read 1 and a well-mapped read 2, a real variant can be dropped: in our reproduction, 14 overlapping pairs at a heterozygous 2-bp deletion (7 reference, 7 deletion) produce no call with read 1 at mapping quality 1 and read 2 at 60, and a clean call (QUAL 89.1, DP 14, AD 7,7) when the two mapping qualities are swapped. Affects v1.5.2 and v1.6.0 (v1.5.1 and earlier unaffected). Fix in progress for v1.6.1.
 - **Sparse long-homopolymer slippage nulls:** On small or targeted regions where Pass-0 calibration observes fewer than 6 sites in a long homopolymer bucket (L >= 10 bp), v1.6.0 inherits shorter-run slippage parameters verbatim and can emit false-positive indels under high (12%–20%) unidirectional slippage: 1 of 3 (12%), 2 of 3 (18%), and 3 of 3 (20%) on isolated L = 10, 16, 20 synthetic 60× nulls, and 4 of 15 (12%, 100×) and 5 of 15 (15%, 60×) at 5 sites per length, vs. 0 across all five in v1.5.2 (fix in progress for 1.7.0; see PR #7 for the original report).
 
 ## What's new in v1.6.0

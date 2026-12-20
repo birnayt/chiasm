@@ -8,6 +8,10 @@ https://github.com/user-attachments/assets/c9483b35-04da-4ba7-bdba-04c5ec875510
 
 CHIASM replaces multi-tool pipelines (`bcftools`, `FreeBayes`, `GATK`, `Clair3`, `Sniffles2`, `cuteSV`) with one native C++20/OpenMP streaming engine for BAM and CRAM. It learns error physics, per-contig ploidy, and genotype dispersion directly from alignments, then emits read-phased SNPs, indels (1–49 bp), subclonal mosaics, and structural variants (DEL, INS, INV, DUP ≥ 50 bp) in VCF v4.3.
 
+## Known issues (1.6.0)
+
+- **Sparse long-homopolymer slippage nulls:** On small or targeted regions where Pass-0 calibration observes fewer than 6 sites in a long homopolymer bucket (L >= 10 bp), v1.6.0 inherits shorter-run slippage parameters verbatim and can emit false-positive indels under high (12%–20%) unidirectional slippage: 1 of 3 (12%), 2 of 3 (18%), and 3 of 3 (20%) on isolated L = 10, 16, 20 synthetic 60× nulls, and 4 of 15 (12%, 100×) and 5 of 15 (15%, 60×) at 5 sites per length, vs. 0 across all five in v1.5.2 (fix in progress for 1.7.0; see PR #7 for the original report).
+
 ## What's new in v1.6.0
 
 - **Full 3.1 Gb human WGS with bounded-RAM streaming:** out-of-order indexed binary candidate spooling, single-sweep micro-assembly, and depth-relative collapsed-satellite bounds (`> 8 × max(75, median_depth)`) scale to full 3.1 Gb human genomes in 14–21 minutes on CPU (5.9–16.3 GB peak RSS, zero GPU), with 100% male chrX/chrY haploid auto-ploidy on HiFi and ONT R10.4.1.

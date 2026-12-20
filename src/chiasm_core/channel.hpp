@@ -844,9 +844,11 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             }
         }
 
-        // Canonical contig order makes Pass-0 window allocation invariant to FASTA/BAM header order.
+        // Canonical (length desc, name asc) order keeps Pass-0 header-order invariant while prioritizing primary chromosomes.
         std::sort(covered_ctgs.begin(), covered_ctgs.end(),
-                  [](const CtgInfo& a, const CtgInfo& b) { return a.name < b.name; });
+                  [](const CtgInfo& a, const CtgInfo& b) {
+                      return a.clen != b.clen ? a.clen > b.clen : a.name < b.name;
+                  });
 
         // Interior stratified window allocation across covered contigs (full 16 windows on single-contig BAMs too)
         size_t n_cov = covered_ctgs.size();
@@ -873,11 +875,15 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             if (n_good >= 4) wins.push_back({ci.name, ci.tid, s, s + wlen});
         }
         if (wins.size() < 4) {
-            // Sparse/regional/targeted BAM: scan actual primary mapped reads in canonical contig-name order.
+            // Sparse/regional/targeted BAM: scan actual primary mapped reads in canonical (length desc, name asc) order.
             std::vector<int> target_order(static_cast<size_t>(hdr->n_targets));
             std::iota(target_order.begin(), target_order.end(), 0);
             std::sort(target_order.begin(), target_order.end(),
-                      [&](int a, int b) { return std::strcmp(hdr->target_name[a], hdr->target_name[b]) < 0; });
+                      [&](int a, int b) {
+                          return hdr->target_len[a] != hdr->target_len[b]
+                                     ? hdr->target_len[a] > hdr->target_len[b]
+                                     : std::strcmp(hdr->target_name[a], hdr->target_name[b]) < 0;
+                      });
             for (int t : target_order) {
                 if (wins.size() >= 8) break;
                 std::string cname = hdr->target_name[t];

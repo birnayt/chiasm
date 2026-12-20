@@ -1,8 +1,10 @@
 """Regression tests for Pass-0 contig-order determinism.
 
-Verifies that reversing FASTA/BAM contig header order produces identical
-Pass-0 channel calibration and per-contig VCF records both in the normal
-16-window path and in the sparse fallback path (wins.size() < 4, > 8 clusters).
+Verifies that Pass-0 channel calibration and per-contig VCF records use a
+canonical (length desc, name asc) contig order across both the normal
+16-window path and the sparse fallback path (wins.size() < 4, > 8 clusters):
+equal-length contigs break ties by name independent of header order, and short
+ASCII-prefix scaffolds (e.g. EBV/HLA) sort behind longer primary chromosomes.
 """
 from __future__ import annotations
 
@@ -230,3 +232,125 @@ def test_pass0_sparse_fallback_contig_order_invariance(tmp_path: Path) -> None:
     rec_ba = _sorted_vcf_records(v_ba)
     assert len(rec_ab) > 0
     assert rec_ab == rec_ba
+
+
+def _make_localized_reads(
+    seq: str, seed: int, loci: list[int], err_rate: float, n_per_locus: int = 40
+) -> list[pysam.AlignedSegment]:
+    lr = random.Random(seed)
+    recs: list[pysam.AlignedSegment] = []
+    rlen = 150
+    for idx, base in enumerate(loci):
+        for i in range(n_per_locus):
+            st = base + lr.randint(0, 60)
+            s = list(seq[st : st + rlen])
+            if err_rate > 0.0:
+                for j in range(rlen):
+                    if lr.random() < err_rate:
+                        s[j] = _mut_base(s[j], lr.randint(1, 3))
+            recs.append(_mk_read(f"l{seed}_{idx}_{i}", 0, st, "".join(s), [(0, rlen)], 16 if (i % 2) else 0))
+    return recs
+
+
+def test_pass0_prioritizes_longer_contigs_over_ascii_prefix_scaffolds(tmp_path: Path) -> None:
+    """With 17 long clean contigs + 1 short noisy scaffold (n_cov = 18), (length desc, name asc) excludes the scaffold."""
+    rng = random.Random(202631)
+    long_len = 30_000
+    short_len = 25_000
+    rlen = 150
+    step = 15
+
+    def tile_clean(seq: str) -> list[pysam.AlignedSegment]:
+        return [
+            _mk_read(f"t_{p}", 0, p, seq[p : p + rlen], [(0, rlen)], 16 if ((p // step) % 2) else 0)
+            for p in range(0, len(seq) - rlen, step)
+        ]
+
+    def tile_noisy(seq: str, seed: int, err_rate: float) -> list[pysam.AlignedSegment]:
+        lr = random.Random(seed)
+        recs: list[pysam.AlignedSegment] = []
+        for p in range(0, len(seq) - rlen, step):
+            s = list(seq[p : p + rlen])
+            for j in range(rlen):
+                if lr.random() < err_rate:
+                    s[j] = _mut_base(s[j], lr.randint(1, 3))
+            recs.append(_mk_read(f"n_{p}", 0, p, "".join(s), [(0, rlen)], 16 if ((p // step) % 2) else 0))
+        return recs
+
+    prim_entries: list[tuple[str, str, list[pysam.AlignedSegment]]] = []
+    for i in range(1, 18):
+        seq = "".join(rng.choice("ACGT") for _ in range(long_len))
+        prim_entries.append((f"chr{i:02d}", seq, tile_clean(seq)))
+
+    scaf_seq = "".join(rng.choice("ACGT") for _ in range(short_len))
+    scaf_reads = tile_noisy(scaf_seq, seed=99, err_rate=0.04)
+
+    def build_pair(tag: str, entries: list[tuple[str, str, list[pysam.AlignedSegment]]]) -> tuple[str, str]:
+        fa = _write_fa(tmp_path / f"{tag}.fa", [(n, s) for n, s, _ in entries])
+        sq = [(n, len(s)) for n, s, _ in entries]
+        recs: list[pysam.AlignedSegment] = []
+        for tid, (n, _, rs) in enumerate(entries):
+            recs.extend(_clone(rs, tid, n))
+        bam = _write_bam(tmp_path / f"{tag}.bam", sq, recs)
+        return bam, fa
+
+    # With n_cov = 18, (k * 18) / 16 for k = 0..15 visits indices [0..7, 9..16] and skips index 17.
+    # Pure ASCII name order places EBV_0 ('E'=69) at index 0 (selected) and zz_0 ('z'=122) at index 17 (excluded).
+    # Canonical (length desc, name asc) order places both EBV_0 and zz_0 at index 17 (excluded).
+    ebv_entry = ("EBV_0", scaf_seq, scaf_reads)
+    zz_entry = ("zz_0", scaf_seq, scaf_reads)
+    bam_ebv_first, fa_ebv_first = build_pair("ebv_first", [ebv_entry] + prim_entries)
+    bam_ebv_last, fa_ebv_last = build_pair("ebv_last", prim_entries + [ebv_entry])
+    bam_zz_last, fa_zz_last = build_pair("zz_last", prim_entries + [zz_entry])
+
+    sig_ebv_first = _channel_signature(bam_ebv_first, fa_ebv_first)
+    sig_ebv_last = _channel_signature(bam_ebv_last, fa_ebv_last)
+    sig_zz_last = _channel_signature(bam_zz_last, fa_zz_last)
+
+    assert sig_ebv_first == sig_ebv_last
+    assert sig_ebv_first == sig_zz_last
+
+
+def test_pass0_sparse_fallback_prioritizes_longer_contigs_over_ascii_prefix_scaffolds(tmp_path: Path) -> None:
+    """In the sparse fallback (8-window cap), two long contigs fill all 8 windows ahead of a short ASCII-prefix scaffold."""
+    rng = random.Random(202637)
+    long_len = 600_000
+    short_len = 120_000
+    s1 = "".join(rng.choice("ACGT") for _ in range(long_len))
+    s2 = "".join(rng.choice("ACGT") for _ in range(long_len))
+    s_scaf = "".join(rng.choice("ACGT") for _ in range(short_len))
+
+    # All clusters sit strictly outside the 16 interior grid windows so wins.size() == 0 < 4 triggers the sparse fallback.
+    # For n_cov = 3, interior centers are 0.2375/0.4125/0.5875/0.7625 of contig length (+/- 12.5 kb).
+    long_loci = [2_000, 30_000, 540_000, 580_000]
+    short_loci = [1_000, 110_000]
+    r1 = _make_localized_reads(s1, seed=101, loci=long_loci, err_rate=0.0)
+    r2 = _make_localized_reads(s2, seed=102, loci=long_loci, err_rate=0.0)
+    r_scaf = _make_localized_reads(s_scaf, seed=103, loci=short_loci, err_rate=0.04)
+
+    def build_pair(tag: str, entries: list[tuple[str, str, list[pysam.AlignedSegment]]]) -> tuple[str, str]:
+        fa = _write_fa(tmp_path / f"{tag}.fa", [(n, s) for n, s, _ in entries])
+        sq = [(n, len(s)) for n, s, _ in entries]
+        recs: list[pysam.AlignedSegment] = []
+        for tid, (n, _, rs) in enumerate(entries):
+            recs.extend(_clone(rs, tid, n))
+        bam = _write_bam(tmp_path / f"{tag}.bam", sq, recs)
+        return bam, fa
+
+    chr1_entry = ("chr01", s1, r1)
+    chr2_entry = ("chr02", s2, r2)
+    # Pure ASCII name order places EBV_0 ('E'=69) ahead of chr01/chr02 ('c'=99) and zz_0 ('z'=122) behind them.
+    # Canonical (length desc, name asc) order places both short scaffolds behind chr01 and chr02.
+    ebv_entry = ("EBV_0", s_scaf, r_scaf)
+    zz_entry = ("zz_0", s_scaf, r_scaf)
+
+    bam_ebv_first, fa_ebv_first = build_pair("sp_ebv_first", [ebv_entry, chr1_entry, chr2_entry])
+    bam_ebv_last, fa_ebv_last = build_pair("sp_ebv_last", [chr1_entry, chr2_entry, ebv_entry])
+    bam_zz_last, fa_zz_last = build_pair("sp_zz_last", [chr1_entry, chr2_entry, zz_entry])
+
+    sig_ebv_first = _channel_signature(bam_ebv_first, fa_ebv_first)
+    sig_ebv_last = _channel_signature(bam_ebv_last, fa_ebv_last)
+    sig_zz_last = _channel_signature(bam_zz_last, fa_zz_last)
+
+    assert sig_ebv_first == sig_ebv_last
+    assert sig_ebv_first == sig_zz_last
